@@ -38,10 +38,10 @@ def lines(n, pw, ph, rnd):
         out.append(b'%.1f %.1f m %.1f %.1f l\n' % (x, y, x + rnd.uniform(-40, 40), y + rnd.uniform(-40, 40)))
     out.append(b'S\n'); return b''.join(out)
 if len(sys.argv) < 2:
-    sys.exit('usage: mkcorpus.py <outdir> [lines] [set] [big]')
+    sys.exit('usage: mkcorpus.py <outdir> [lines] [set] [big] [heavy] [tall]')
 out = sys.argv[1]; want = sys.argv[2:] or ['lines', 'set']
-bad = [n for n in want if n not in ('lines', 'set', 'big', 'heavy')]
-if bad: sys.exit('unknown file(s): %s (choose from lines, set, big, heavy)' % ' '.join(bad))
+bad = [n for n in want if n not in ('lines', 'set', 'big', 'heavy', 'tall')]
+if bad: sys.exit('unknown file(s): %s (choose from lines, set, big, heavy, tall)' % ' '.join(bad))
 os.makedirs(out, exist_ok=True)
 rnd = random.Random(7)
 def mk_lines(w):
@@ -76,3 +76,10 @@ def mk_heavy(w):
     return b''.join(packed), b''
 if 'heavy' in want:
     doc(os.path.join(out, 'heavy.pdf'), [(3370, 2384, mk_heavy)]); print('heavy.pdf done', flush=True)
+# DS2.2 phone check: one strip page 24 times taller than wide (600 x 14400 pt, PDF's largest side),
+# so the fit image at 1600 px wide would be 1600 x 38,400 without the 16 Mpx cap.
+def mk_tall(w):
+    tb = b''.join(b'BT /F1 40 Tf 40 %d Td (TALL TEST PAGE - ROW %d) Tj ET\n' % (y, y // 1200 + 1) for y in range(600, 14400, 1200))
+    return zlib.compress(lines(20000, 600, 14400, rnd) + tb, 6), b''
+if 'tall' in want:
+    doc(os.path.join(out, 'tall.pdf'), [(600, 14400, mk_tall)]); print('tall.pdf done', flush=True)

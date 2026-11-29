@@ -360,6 +360,7 @@ impl Engine {
 
     /// Start with explicit guard limits.
     pub fn start_with(limits: GuardConfig) -> std::io::Result<Engine> {
+        crate::diag::install();
         let (req_tx, req_rx) = channel::<Msg>();
         let (ev_tx, ev_rx) = channel::<Event>();
         let shared = Arc::new(Shared {
@@ -386,6 +387,9 @@ impl Engine {
             // The approved anti-aliasing level (BASELINE: faster than MuPDF's default 8; owner's visual
             // check on the phone). Per thread: this is the only thread that draws.
             crate::set_aa_level(ENGINE_AA_LEVEL);
+            // MuPDF error text can carry document-derived words: logged in debug builds only.
+            #[cfg(debug_assertions)]
+            crate::diag::watch_mupdf_errors();
             Worker {
                 rx: req_rx,
                 tx: ev_tx,

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mupdf::{Device, Matrix, Pixmap};
+use mupdf::{Matrix, Pixmap};
 
 use crate::{Bounds, Cookie, Doc, Rendered};
 
@@ -284,10 +284,7 @@ pub fn direct_fit_bounds(doc: &Doc, page: i32, width: u32, cookie: &Cookie) -> c
     let t = Instant::now();
     let mut pm = Pixmap::new_with_rect(&doc.rgb, r, false)?;
     pm.clear_with(255)?;
-    {
-        let d = Device::from_pixmap(&pm)?;
-        p.run_with_cookie(&d, &Matrix::new_scale(s, s), cookie)?;
-    }
+    crate::draw::draw(crate::draw::Source::Page(&p), &pm, &Matrix::new_scale(s, s), Some(cookie))?;
     Ok((crate::finish(&pm, load_ms, ms_since(t))?, b))
 }
 
@@ -304,10 +301,7 @@ pub fn direct_region(doc: &Doc, page: i32, zoom: f32, x0: i32, y0: i32, w: u32, 
     let (p, _b, load_ms) = doc.load(page)?;
     let t = Instant::now();
     let tile = crate::new_region(&doc.rgb, x0, y0, w, h)?;
-    {
-        let d = Device::from_pixmap(&tile)?;
-        p.run_with_cookie(&d, &Matrix::new_scale(zoom, zoom), cookie)?;
-    }
+    crate::draw::draw(crate::draw::Source::Page(&p), &tile, &Matrix::new_scale(zoom, zoom), Some(cookie))?;
     crate::finish(&tile, load_ms, ms_since(t))
 }
 

@@ -27,6 +27,8 @@
 //! ```
 
 pub mod api;
+pub mod diag;
+mod draw;
 pub mod guard;
 pub mod mem;
 pub mod view;
@@ -324,10 +326,7 @@ impl Doc {
         let (p, _b, load_ms) = self.load(page)?;
         let t = Instant::now();
         let tile = new_tile(&self.rgb, x0, y0)?;
-        {
-            let dev = Device::from_pixmap(&tile)?;
-            p.run(&dev, &Matrix::new_scale(zoom, zoom))?;
-        }
+        draw::draw(draw::Source::Page(&p), &tile, &Matrix::new_scale(zoom, zoom), None)?;
         let render_ms = ms_since(t);
         finish(&tile, load_ms, render_ms)
     }
@@ -436,10 +435,7 @@ impl DisplayList {
         let t = Instant::now();
         let mut pm = Pixmap::new_with_rect(&rgb, r, false)?;
         pm.clear_with(255)?;
-        {
-            let d = Device::from_pixmap(&pm)?;
-            self.replay(&d, &Matrix::new_scale(s, s), irect_to_rect(r), cookie)?;
-        }
+        self.replay(&pm, &Matrix::new_scale(s, s), irect_to_rect(r), cookie)?;
         let render_ms = ms_since(t);
         finish(&pm, 0.0, render_ms)
     }
@@ -469,21 +465,15 @@ impl DisplayList {
         let rgb = Colorspace::device_rgb();
         let t = Instant::now();
         let tile = new_region(&rgb, x0, y0, w, h)?;
-        {
-            let d = Device::from_pixmap(&tile)?;
-            let area = Rect { x0: x0 as f32, y0: y0 as f32, x1: x0 as f32 + w as f32, y1: y0 as f32 + h as f32 };
-            self.replay(&d, &Matrix::new_scale(zoom, zoom), area, cookie)?;
-        }
+        let area = Rect { x0: x0 as f32, y0: y0 as f32, x1: x0 as f32 + w as f32, y1: y0 as f32 + h as f32 };
+        self.replay(&tile, &Matrix::new_scale(zoom, zoom), area, cookie)?;
         let render_ms = ms_since(t);
         finish(&tile, 0.0, render_ms)
     }
 
-    fn replay(&self, d: &Device, ctm: &Matrix, area: Rect, cookie: Option<&Cookie>) -> Result<()> {
-        match cookie {
-            Some(c) => self.inner.run_with_cookie(d, ctm, area, c)?,
-            None => self.inner.run(d, ctm, area)?,
-        }
-        Ok(())
+    /// Replay the list into `pm` (the device is closed inside a MuPDF try: see [`draw`]).
+    fn replay(&self, pm: &Pixmap, ctm: &Matrix, area: Rect, cookie: Option<&Cookie>) -> Result<()> {
+        draw::draw(draw::Source::List(&self.inner, area), pm, ctm, cookie)
     }
 }
 

@@ -22,9 +22,11 @@ fn mupdf_include() -> PathBuf {
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc/fdstream.c");
+    println!("cargo:rerun-if-changed=csrc/draw.c");
     println!("cargo:rerun-if-changed=build.rs");
     cc::Build::new()
         .file("csrc/fdstream.c")
+        .file("csrc/draw.c")
         .include(mupdf_include())
         .warnings(false)
         .compile("gl-fdstream");

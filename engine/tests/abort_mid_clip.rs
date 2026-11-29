@@ -1,0 +1,141 @@
+//! 0.1.14 fix: a draw stopped (cookie abort) while a clip was open ended the whole app.
+//!
+//! Phone crash, 0.1.13 diagnostic build: a region draw from the display list was aborted part way
+//! (a newer region request superseded it). MuPDF's draw device then still had the clip on its stack,
+//! so closing the device threw "items left on stack in draw device". The `mupdf` crate closes the
+//! device in `Drop` with no try around it, so the error was uncaught and MuPDF called exit(1).
+//! The app just closed (Android: EXIT_SELF, status 1); the GLDIAG stack was
+//! exit <- throw <- fz_rethrow <- fz_close_device <- Device::drop <- DisplayList::render_region_cookie.
+//!
+//! Each case runs in a child process, because before the fix the child exits with code 1.
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::Arc;
+
+use greenline_engine::{guard, Cookie, Doc};
+
+/// Fill operators inside the clip: enough that the draw takes far longer than the abort takes to land.
+const FILLS: usize = 40_000;
+
+/// A one-page PDF: `q <clip> W n`, FILLS small filled squares, `Q`.
+fn clip_pdf() -> Vec<u8> {
+    let mut content = String::from("q 10 10 580 580 re W n\n");
+    for i in 0..FILLS {
+        let (x, y) = ((i * 7) % 560 + 15, (i * 13) % 560 + 15);
+        content.push_str(&format!("{} 0 0 rg {x} {y} 6 6 re f\n", (i % 10) as f32 / 10.0));
+    }
+    content.push_str("Q\n");
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 600] /Contents 4 0 R /Resources << >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// Runs `draw` with a cookie that another thread aborts once the draw is well inside the clip.
+/// Returns (the draw's result was Ok, nodes done when the abort was set).
+fn draw_with_abort(draw: impl FnOnce(&Cookie) -> bool) -> (bool, usize) {
+    let cookie = Cookie::new().unwrap();
+    // SAFETY (test only): `Cookie`'s only field is the `fz_cookie` pointer (asserted in worker.rs);
+    // the watcher reads `progress` and writes `abort`, the two int fields MuPDF polls without locks,
+    // and is joined before the cookie is dropped.
+    let raw: *mut mupdf_sys::fz_cookie = unsafe { std::mem::transmute_copy(&cookie) };
+    let addr = raw as usize;
+    let done = Arc::new(AtomicBool::new(false));
+    let at = Arc::new(AtomicUsize::new(0));
+    let watcher = {
+        let (done, at) = (done.clone(), at.clone());
+        std::thread::spawn(move || {
+            let c = addr as *mut mupdf_sys::fz_cookie;
+            while !done.load(SeqCst) {
+                let p = unsafe { std::ptr::read_volatile(&(*c).progress) };
+                if p > 200 {
+                    unsafe { std::ptr::write_volatile(&mut (*c).abort, 1) };
+                    at.store(p as usize, SeqCst);
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+        })
+    };
+    let ok = draw(&cookie);
+    done.store(true, SeqCst);
+    watcher.join().unwrap();
+    (ok, at.load(SeqCst))
+}
+
+fn child(case: &str) {
+    let dir = std::env::temp_dir().join(format!("gl-abort-clip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("clip.pdf");
+    std::fs::write(&path, clip_pdf()).unwrap();
+    let doc = Doc::open(&path).unwrap();
+    let (ok, at) = match case {
+        "list" => {
+            let built = doc.build_display_list(0).unwrap();
+            draw_with_abort(|c| built.list.render_region_cookie(4.0, 0, 0, 2400, 2400, Some(c)).is_ok())
+        }
+        "fit" => {
+            let built = doc.build_display_list(0).unwrap();
+            draw_with_abort(|c| built.list.render_fit_cookie(2400, Some(c)).is_ok())
+        }
+        "direct" => draw_with_abort(|c| guard::direct_region(&doc, 0, 4.0, 0, 0, 2400, 2400, c).is_ok()),
+        _ => unreachable!(),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    // Nodes in the list: the clip, FILLS fills (some carry a colour change), the pop.
+    println!("CHILD-RETURNED case={case} ok={ok} abort_at={at}");
+}
+
+fn run_case(name: &str, case: &str) {
+    if std::env::var("GL_ABORT_CHILD").as_deref() == Ok(case) {
+        child(case);
+        return;
+    }
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env("GL_ABORT_CHILD", case)
+        .output()
+        .unwrap();
+    let so = String::from_utf8_lossy(&out.stdout);
+    let se = String::from_utf8_lossy(&out.stderr);
+    eprintln!("{so}{se}");
+    assert_eq!(out.status.code(), Some(0), "the process must survive an abort inside a clip");
+    let line = so.lines().find(|l| l.contains("CHILD-RETURNED")).expect("the draw returned");
+    let at: usize = line.rsplit("abort_at=").next().unwrap().parse().unwrap();
+    assert!(at > 0 && at < FILLS, "the abort landed inside the clip (at {at} of {FILLS})");
+    if case != "direct" {
+        // Replaying a list stops with the clip still open, so closing the device must fail (and be
+        // returned as an error). The direct draw stays Ok: MuPDF's PDF interpreter pops the clip itself.
+        assert!(line.contains("ok=false"), "the aborted list draw returned an error: {line}");
+    }
+}
+
+#[test]
+fn list_region_aborted_inside_a_clip_does_not_end_the_process() {
+    run_case("list_region_aborted_inside_a_clip_does_not_end_the_process", "list");
+}
+
+#[test]
+fn list_fit_aborted_inside_a_clip_does_not_end_the_process() {
+    run_case("list_fit_aborted_inside_a_clip_does_not_end_the_process", "fit");
+}
+
+#[test]
+fn direct_region_aborted_inside_a_clip_does_not_end_the_process() {
+    run_case("direct_region_aborted_inside_a_clip_does_not_end_the_process", "direct");
+}
