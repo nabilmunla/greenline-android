@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "greenline"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "greenline-engine",
  "mupdf-sys",
