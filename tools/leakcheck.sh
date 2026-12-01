@@ -258,6 +258,13 @@ unpack_and_scan() {
         fail "archive has two entries with the same path, so it cannot be inspected: $(safe_name "${prefix%!/}")"
         return
     fi
+    # A name not in plain form (//, a . or .. part, a leading / or ./) is written by unzip under another
+    # path, where it can overwrite an earlier entry before the content scan. Fail closed (not printed).
+    if LC_ALL=C grep -a -q -E '//|(^|/)\.\.?(/|$)|^/' "$raw"; then
+        rm -f "$raw"
+        fail "archive has an entry name not in plain form, so it cannot be inspected: $(safe_name "${prefix%!/}")"
+        return
+    fi
     tr '\n' '\0' <"$raw" >"$raw.0"
     check_names "$raw.0" "$prefix"
     rm -f "$raw" "$raw.0"
@@ -297,6 +304,15 @@ NFILES=0
 if [[ -d $TARGET ]]; then
     scan_tree "${TARGET%/}" "" 0
 elif [[ -f $TARGET ]]; then
+    # The file's own bytes first: an archive comment (or other data outside the members) is not
+    # unpacked by unzip.
+    deny_content "$TARGET"
+    rc=$?
+    if ((rc == 0)); then
+        fail "deny-list string found in the content of: $(safe_name "${TARGET##*/}")"
+    elif ((rc != 1)); then
+        fail "scan error while reading: $(safe_name "${TARGET##*/}")"
+    fi
     unpack_and_scan "$TARGET" "" 1
 else
     die "target is neither a file nor a folder: $TARGET"

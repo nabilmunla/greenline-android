@@ -65,9 +65,10 @@
   }
 
   // The image event of `kind` for `page` of this run's document; an engine error or a cancel stops.
+  // A cancelled event counts only after Cancel: the engine sends one itself when show_page moves on.
   async function waitImage(page, kind) {
     const ev = await waitFor((e) => e.doc === doc &&
-      ((e.type === "image" && e.page === page && e.kind === kind) || e.type === "error" || e.type === "cancelled"));
+      ((e.type === "image" && e.page === page && e.kind === kind) || e.type === "error" || (e.type === "cancelled" && run.cancel)));
     if (ev.type === "error") throw new Stop("engine_error", { engine_error: ev.code });
     if (ev.type === "cancelled") throw new Stop("cancelled");
     return ev;
@@ -455,11 +456,14 @@
     }
   }
 
-  $("run").addEventListener("click", runFile);
+  let running = null;  // promise of the last runFile
+  $("run").addEventListener("click", () => { running = runFile(); });
   $("cancel").addEventListener("click", cancelRun);
   $("export").addEventListener("click", exportResults);
   $("back").addEventListener("click", async () => {
     if (run.active) await cancelRun();
+    // Leave only after the run has ended (measure_end, then close_doc).
+    if (running) { try { await running; } catch (_) { /* leave anyway */ } }
     location.href = "index.html";
   });
   refresh();

@@ -238,7 +238,8 @@ python3 -I "$T/mkabs.py" "$T/abs.zip"
 unzip -qq -o -d "$T/abs_x" "$T/abs.zip" </dev/null >/dev/null 2>&1
 ABSRC=$?
 if ((ABSRC == 1)); then report "fixture check: real unzip exits 1 on the absolute-path zip" 1 ""; else report "fixture check: real unzip exits 1 on the absolute-path zip" 0 "unzip rc=$ABSRC"; fi
-expect_fail "zip that makes unzip exit 1 (warning) fails, never passes" "$T/abs.zip" "cannot unpack archive"
+# (since DS3.6 #4 the leading / is caught by the plain-form name check, before unzip runs)
+expect_fail "zip that makes unzip exit 1 (warning) fails, never passes" "$T/abs.zip" "cannot be inspected"
 
 # (ii) a unzip stand-in that skips one member and exits 1, as the unzip manual describes for
 # unsupported methods or unknown passwords (the real unzip here exits 81 for those, so simulate).
@@ -281,6 +282,37 @@ stage dup_nested
 cp "$T/dup.zip" "$T/dup_nested/inner.jar"
 mkzip "$T/dup_nested.zip" "$T/dup_nested"
 expect_fail "duplicate path inside a nested jar fails" "$T/dup_nested.zip" "same path"
+# 9d. (DS3.6 #4) an entry name not in plain form: unzip writes dir//same.bin or dir/./same.bin to
+# dir/same.bin, so a PDF stored first under the plain name is overwritten before the content scan.
+cat >"$T/mkalias.py" <<'PY'
+import sys, warnings, zipfile
+warnings.simplefilter("ignore")
+out, alias = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+    z.writestr("readme.txt", "hello, nothing to see\n")
+    z.writestr("dir/same.bin", b"%PDF-1.7\nfirst copy\n")
+    z.writestr(alias, b"clean last copy\n")
+PY
+python3 -I "$T/mkalias.py" "$T/alias_dbl.zip" "dir//same.bin"
+expect_fail "zip with dir/same.bin (PDF) then dir//same.bin (clean) fails" "$T/alias_dbl.zip" "not in plain form"
+run "$DL" "$T/alias_dbl.zip"
+if grep -qF "same.bin" <<<"$OUT"; then report "plain-form failure does not print the entry name" 0 "name printed"; else report "plain-form failure does not print the entry name" 1 ""; fi
+stage alias_nested
+cp "$T/alias_dbl.zip" "$T/alias_nested/inner.jar"
+mkzip "$T/alias_nested.zip" "$T/alias_nested"
+expect_fail "dir//same.bin inside a nested jar fails" "$T/alias_nested.zip" "not in plain form"
+python3 -I "$T/mkalias.py" "$T/alias_dot.zip" "dir/./same.bin"
+expect_fail "zip with dir/same.bin (PDF) then dir/./same.bin (clean) fails" "$T/alias_dot.zip" "not in plain form"
+# 9e. (DS3.6 #10) a deny-list line in the archive comment of a clean zip (in no member)
+cat >"$T/mkcomment.py" <<'PY'
+import sys, zipfile
+out, comment = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("readme.txt", "hello, nothing to see\n")
+    z.comment = comment.encode()
+PY
+python3 -I "$T/mkcomment.py" "$T/comment.zip" "$DENYSTR"
+expect_fail "clean zip with a deny-list line in its archive comment fails" "$T/comment.zip" "deny-list string"
 # 10. git history (bundle): a PDF or secret that was committed and later removed
 git_commit() { git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
 mkrepo() {

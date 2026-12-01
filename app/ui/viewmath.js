@@ -68,11 +68,11 @@
   // New view for two fingers moving from (p0a, p0b) to (p1a, p1b), points as
   // {x, y} in viewport CSS px. Scale follows the distance ratio; the page point
   // under the old midpoint ends up under the new midpoint (pinch + pan in one).
-  // Not clamped. If the fingers started on the same spot, scale is unchanged.
+  // Not clamped. If the fingers started or ended on the same spot, scale is unchanged.
   function pinch(view, p0a, p0b, p1a, p1b) {
     var d0 = hypot(p0b.x - p0a.x, p0b.y - p0a.y);
     var d1 = hypot(p1b.x - p1a.x, p1b.y - p1a.y);
-    var s1 = d0 > 1e-9 ? view.s * (d1 / d0) : view.s;
+    var s1 = d0 > 1e-9 && d1 > 1e-9 ? view.s * (d1 / d0) : view.s;
     var m0x = (p0a.x + p0b.x) / 2, m0y = (p0a.y + p0b.y) / 2;
     var m1x = (p1a.x + p1b.x) / 2, m1y = (p1a.y + p1b.y) / 2;
     var ax = view.ox + m0x / view.s;    // anchor page point under old midpoint
@@ -88,9 +88,9 @@
     var raw = pinch(view, p0a, p0b, p1a, p1b);
     var s1 = clampScale(raw.s, limits.fit, limits.max);
     var m1x = (p1a.x + p1b.x) / 2, m1y = (p1a.y + p1b.y) / 2;
-    // page point under the new midpoint in the unclamped result (= the anchor)
-    var ax = raw.ox + m1x / raw.s;
-    var ay = raw.oy + m1y / raw.s;
+    // the anchor: page point under the old midpoint in the input view (not via raw.s)
+    var ax = view.ox + (p0a.x + p0b.x) / 2 / view.s;
+    var ay = view.oy + (p0a.y + p0b.y) / 2 / view.s;
     return clampOffset({ s: s1, ox: ax - m1x / s1, oy: ay - m1y / s1 },
       limits.ptW, limits.ptH, limits.viewW, limits.viewH);
   }
@@ -119,6 +119,8 @@
     if (xb <= xa || yb <= ya) return out;
     var tx0 = Math.floor(xa / T), tx1 = Math.min(nx - 1, Math.ceil(xb / T) - 1);
     var ty0 = Math.floor(ya / T), ty1 = Math.min(ny - 1, Math.ceil(yb / T) - 1);
+    // Over 4096 tiles in view (A0 at fit, level 4, is 140): no list, it could never be drawn.
+    if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 4096) return out;
     for (var ty = ty0; ty <= ty1; ty++) {
       for (var tx = tx0; tx <= tx1; tx++) {
         out.push({ tx: tx, ty: ty, x0: tx * T, y0: ty * T });

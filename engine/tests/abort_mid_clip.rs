@@ -94,6 +94,20 @@ fn child(case: &str) {
             draw_with_abort(|c| built.list.render_fit_cookie(2400, Some(c)).is_ok())
         }
         "direct" => draw_with_abort(|c| guard::direct_region(&doc, 0, 4.0, 0, 0, 2400, 2400, c).is_ok()),
+        // DS3.2 (S2): the page read itself aborted inside the clip. The list device is closed in
+        // mupdf's `Device::drop` with no try, as the draw device was before 0.1.14.
+        "build" => {
+            let full = Cookie::new().unwrap();
+            doc.build_display_list_with_cookie(0, &full).unwrap();
+            let mut fin = 0;
+            let r = draw_with_abort(|c| {
+                let ok = doc.build_display_list_with_cookie(0, c).is_ok();
+                fin = c.progress();
+                ok
+            });
+            println!("CHILD-BUILD final={fin} full={}", full.progress());
+            r
+        }
         _ => unreachable!(),
     };
     let _ = std::fs::remove_dir_all(&dir);
@@ -118,7 +132,15 @@ fn run_case(name: &str, case: &str) {
     let line = so.lines().find(|l| l.contains("CHILD-RETURNED")).expect("the draw returned");
     let at: usize = line.rsplit("abort_at=").next().unwrap().parse().unwrap();
     assert!(at > 0 && at < FILLS, "the abort landed inside the clip (at {at} of {FILLS})");
-    if case != "direct" {
+    if case == "build" {
+        // The PDF interpreter pops the clip itself (as in the direct draw), so the build returns Ok
+        // with a partial list. The abort is reported by the cookie, which the worker checks
+        // (run_stopped) before it keeps a list; here: the read stopped well short of the full one.
+        let b = so.lines().find(|l| l.contains("CHILD-BUILD")).expect("the build case reported its progress");
+        let num = |k: &str| -> i64 { b.split(k).nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+        let (fin, full) = (num("final="), num("full="));
+        assert!(fin > 0 && fin < full / 2, "the aborted build stopped early: {fin} of {full}");
+    } else if case != "direct" {
         // Replaying a list stops with the clip still open, so closing the device must fail (and be
         // returned as an error). The direct draw stays Ok: MuPDF's PDF interpreter pops the clip itself.
         assert!(line.contains("ok=false"), "the aborted list draw returned an error: {line}");
@@ -138,4 +160,9 @@ fn list_fit_aborted_inside_a_clip_does_not_end_the_process() {
 #[test]
 fn direct_region_aborted_inside_a_clip_does_not_end_the_process() {
     run_case("direct_region_aborted_inside_a_clip_does_not_end_the_process", "direct");
+}
+
+#[test]
+fn list_build_aborted_inside_a_clip_does_not_end_the_process() {
+    run_case("list_build_aborted_inside_a_clip_does_not_end_the_process", "build");
 }

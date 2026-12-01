@@ -585,6 +585,162 @@
       await sleep(300); // the overlay's own timer (250 ms) runs
       ok(p.$("overlay").hidden, "the overlay is not waiting for an image that will never come");
     }));
+
+    // ---------------------------------------------------------------- DS3.4
+    await test("DS3.4 #2: with no tile cached, a draw makes no visibleTiles call", () => withViewer({ dir: "vertical" }, async (p) => {
+      const GM = p.win.GLMath;
+      const realTiles = GM.visibleTiles, realDraw = p.ctx.drawImage;
+      let calls = 0, draws = 0;
+      GM.visibleTiles = function () { calls++; return realTiles.apply(this, arguments); };
+      p.ctx.drawImage = function () { draws++; return realDraw.apply(this, arguments); };
+      try {
+        p.down(180, 400);
+        p.move(180, 380);
+        p.move(180, 360); // the page follows the finger: a redraw is waiting
+        p.V.step(16);
+        ok(draws > 0, "a draw ran");
+        eq(calls, 0, "visibleTiles calls in the draw");
+      } finally {
+        GM.visibleTiles = realTiles;
+        p.ctx.drawImage = realDraw;
+        p.up(180, 360);
+        p.idle();
+      }
+    }));
+
+    // ---------------------------------------------------------------- DS3.5
+    await test("DS3.5 #18: toolbar showing, one tap: the toolbar hides", () => withViewer({}, async (p) => {
+      ok(!p.$("viewer").classList.contains("bare"), "toolbar showing after open");
+      p.tap(180, 370);
+      await sleep(400); // past TAP_WAIT_MS (260)
+      ok(p.$("viewer").classList.contains("bare"), "toolbar hidden after the tap");
+    }));
+
+    await test("DS3.5 #18: toolbar hidden, one tap: the toolbar shows", () => withViewer({}, async (p) => {
+      p.$("viewer").classList.add("bare");
+      p.tap(180, 370);
+      await sleep(400);
+      ok(!p.$("viewer").classList.contains("bare"), "toolbar showing after the tap");
+    }));
+
+    // Sharp region requests that never answer; each records its gen and whether it was aborted.
+    const holdTiles = (p) => {
+      const reqs = [];
+      p.V.tileFetch = (url, opt) => {
+        const r = { gen: +/[?&]gen=(\d+)/.exec(url)[1], aborted: false };
+        reqs.push(r);
+        return new Promise((_, rej) => { if (opt.signal) opt.signal.addEventListener("abort", () => { r.aborted = true; rej(new Error("aborted")); }); });
+      };
+      return reqs;
+    };
+    const zoomIn = (p) => { p.tap(180, 370); p.V.t += 100; p.tap(180, 370); p.idle(); };
+
+    await test("DS3.5 #19: leaving (Back button) while a sharp request runs: drop_sharp with its gen, fetch aborted", () => withViewer({}, async (p) => {
+      const reqs = holdTiles(p);
+      zoomIn(p);
+      await sleep(300); // the view settles and asks for a sharp region
+      eq(reqs.length, 1, "one sharp request in flight");
+      p.$("v_back").click();
+      ok(p.$("viewer").hidden, "the viewer is hidden");
+      await sleep(30);
+      ok(reqs[0].aborted, "the fetch was aborted");
+      ok(p.V.drops.indexOf(reqs[0].gen) >= 0, "drop_sharp for gen " + reqs[0].gen + ": " + p.V.drops.join(","));
+    }));
+
+    await test("DS3.5 #19: leaving (Android Back) while a sharp request runs: drop_sharp with its gen, fetch aborted", () => withViewer({}, async (p) => {
+      const reqs = holdTiles(p);
+      zoomIn(p);
+      await sleep(300);
+      leave(p); // zoomed: the first Back goes to fit
+      p.idle();
+      await sleep(300); // at fit the 150 x 200 px image is not sharp enough: a region is asked for
+      ok(!p.$("viewer").hidden, "still in the viewer at fit");
+      ok(reqs.length >= 1 && !reqs[reqs.length - 1].aborted, "a sharp request in flight at fit: " + reqs.length);
+      const last = reqs[reqs.length - 1];
+      leave(p);
+      ok(p.$("viewer").hidden, "the viewer is hidden");
+      await sleep(30);
+      ok(last.aborted, "the fetch was aborted");
+      ok(p.V.drops.indexOf(last.gen) >= 0, "drop_sharp for gen " + last.gen + ": " + p.V.drops.join(","));
+    }));
+
+    await test("DS3.5 #19: pan, leave inside the settle time: no sharp request after leaving", () => withViewer({}, async (p) => {
+      const reqs = holdTiles(p);
+      zoomIn(p);
+      await sleep(300);
+      eq(reqs.length, 1, "one sharp request after zooming");
+      p.drag([100, 370], [200, 370], 400);
+      p.idle();
+      p.$("v_back").click(); // well inside the 150 ms settle time
+      await sleep(300);
+      eq(reqs.length, 1, "no new gl://tile request after leaving");
+    }));
+
+    await test("DS3.5 #19: left before the sharp image landed, entered again: one new region request", () => withViewer({}, async (p) => {
+      const reqs = holdTiles(p);
+      zoomIn(p);
+      await sleep(300);
+      eq(reqs.length, 1, "one sharp request after zooming");
+      p.$("v_back").click();
+      await sleep(30);
+      ok(p.win.GLViewer.resume(), "resume");
+      p.idle();
+      await sleep(300);
+      eq(reqs.length, 2, "one region request after coming back");
+      ok(reqs[1].gen > reqs[0].gen, "with a newer gen");
+    }));
+
+    // The page images through a test fetch: `img(id)` answers for gl://img ids, null means the stub's answer.
+    const imgFetch = (p, img) => {
+      p.win.fetch = (url, opt) => {
+        const m = /img\?id=(\d+)/.exec(String(url));
+        const r = m ? img(+m[1]) : null;
+        return r || p.V.fetch(url, opt);
+      };
+    };
+    const notFound = () => Promise.resolve({ status: 404, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) });
+    const nextPage = (p) => { p.$("v_next").click(); p.idle(); };
+
+    await test("DS3.5 #20: the fit image fails (404): Couldn't load the page with Retry, overlay not waiting; Retry asks again", () => withViewer({ dir: "vertical" }, async (p) => {
+      imgFetch(p, (id) => (id === 2 ? notFound() : null)); // page 2's fit image
+      nextPage(p);
+      await sleep(30);
+      eq(p.page(), 1, "on page 2");
+      ok(!p.$("vmsg").hidden, "the message is shown");
+      eq(p.$("vmsg_t").textContent, "Couldn't load the page");
+      ok(!p.$("vmsg_retry").hidden, "with a retry button");
+      p.V.t += 2000;
+      await sleep(300);
+      ok(p.$("overlay").hidden, "the overlay is not waiting");
+      imgFetch(p, () => null);
+      p.$("vmsg_retry").click();
+      await p.shows(1);
+      eq(p.V.shown.join(","), "0,1,1", "Retry sent show_page again");
+      ok(p.$("vmsg").hidden, "message gone after the retry");
+    }));
+
+    await test("DS3.5 #20: only the low-res image fails, then a good fit image: no message", () => withViewer({ dir: "vertical" }, async (p) => {
+      imgFetch(p, (id) => (id === 99 ? notFound() : null));
+      nextPage(p);
+      eq(p.page(), 1, "on page 2");
+      p.V.listeners["gl-image"]({ payload: { doc: 1, page: 1, kind: "lowres", id: 99, pt_w: 600, pt_h: 800 } });
+      await p.shows(1);
+      await sleep(30);
+      ok(p.$("vmsg").hidden, "no message");
+    }));
+
+    await test("DS3.5 #20: the page changed before the fit image failed: no message", () => withViewer({ dir: "vertical", pages: 3 }, async (p) => {
+      let fail = null;
+      imgFetch(p, (id) => (id === 2 ? new Promise((r) => { fail = r; }) : null));
+      nextPage(p);
+      await sleep(30);
+      ok(fail, "page 2's fit image is being fetched");
+      nextPage(p);
+      await p.shows(2);
+      fail({ status: 404, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) });
+      await sleep(30);
+      ok(p.$("vmsg").hidden, "no message");
+    }));
   }
 
   run().then(() => {

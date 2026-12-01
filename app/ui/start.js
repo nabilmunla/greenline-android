@@ -24,6 +24,8 @@
   let refreshSeq = 0;
   let dismissedMem = false;
   let incomingCheck = null;  // the running incoming check (a promise: true if it opened a file), or null
+  const opensRunning = new Set(); // GLViewer.open calls made from here that have not ended yet
+  let busyNote = null;       // the "Still opening..." note on screen (a token), or null
   let sheetOpen = null; // which sheet is open: "about", "settings" or null (only one at a time)
   let sheetPushed = false;
   let menuAnchor = null;
@@ -156,20 +158,50 @@
 
   // --- opening ----------------------------------------------------------------------------------------
 
+  // GLViewer.open, kept in opensRunning until it ends (the "Still opening..." note waits for it).
+  function viewerOpen(v, source, startPage) {
+    const p = Promise.resolve(v.open(source, startPage));
+    opensRunning.add(p);
+    const end = () => { opensRunning.delete(p); };
+    p.then(end, end);
+    return p;
+  }
+
+  // DS3.10: a tap while another file is still opening gets a short note (never a file name). It goes when
+  // the opens running now have ended, unless their result replaced it with a message of its own.
+  const BUSY_NOTE = "Still opening...";
+  function showBusyNote() {
+    const token = {};
+    busyNote = token;
+    showMsg(BUSY_NOTE, null);
+    Promise.all(Array.from(opensRunning, (p) => p.then(() => {}, () => {}))).then(() => {
+      if (busyNote !== token) return;
+      busyNote = null;
+      if ($("smsg_t").textContent === BUSY_NOTE) hideMsg();
+    });
+  }
+
   async function openSource(source, startPage, rec) {
     closeMenu();
     let r = null;
+    let busy = false;
     try {
       const v = viewer();
       if (!v || typeof v.open !== "function") return;
       const check = incomingCheck;
-      r = await v.open(source, startPage);
+      r = await viewerOpen(v, source, startPage);
       // null: the viewer was busy. If that was the incoming check, wait for it and try once more, unless
       // it opened a file (that file is now on screen).
-      if (!r && check && !(await check)) r = await v.open(source, startPage);
+      let opened = false;
+      if (!r && check) {
+        opened = await check;
+        if (!opened) r = await viewerOpen(v, source, startPage);
+      }
+      busy = !r && !opened;
     } catch (_) {
       r = { error: "E_OPEN_FAILED" };
     }
+    if (busy) showBusyNote();
     handleResult(r, rec || null);
   }
 
@@ -188,7 +220,7 @@
     if (!v || typeof v.open !== "function") return Promise.resolve(false);
     const run = (async () => {
       try {
-        const r = await v.open({ kind: "incoming" });
+        const r = await viewerOpen(v, { kind: "incoming" });
         handleResult(r, null);
         return !!r && !r.error;
       } catch (_) {

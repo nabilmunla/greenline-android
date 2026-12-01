@@ -212,6 +212,7 @@
     if (!tiles) return;
     const sh = S.sharp;
     if (sh && sh.page === S.page) ctx.drawImage(sh.bmp, sh.x0 / sh.z, sh.y0 / sh.z, sh.w / sh.z, sh.h / sh.z);
+    if (!cache.size) return; // no tile cached: nothing to look up
     for (const L of LEVELS) {
       if (L <= imgPxPerPt()) continue; // no sharper than the fit image
       for (const t of M.visibleTiles(v, S.vw, S.vh, L, ptW, ptH, TILE)) {
@@ -446,9 +447,17 @@
 
   async function fetchImage(ev) {
     const doc = S.doc, page = S.page, rank = ev.kind === "fit" ? 2 : 1;
+    // The fit image of the page on screen failed and no fit image shows: say so, with Retry. A failed
+    // low-res image stays silent (the fit image follows).
+    const fitFailed = () => {
+      if (rank !== 2 || doc !== S.doc || page !== S.page || (S.img && S.img.rank >= 1.5)) return;
+      S.waiting = false;
+      updateOverlay();
+      showMsg("Couldn't load the page", true);
+    };
     try {
       const r = await fetch(GL + "img?id=" + ev.id, { cache: "no-store" });
-      if (r.status !== 200) return;
+      if (r.status !== 200) { fitFailed(); return; }
       const w = +r.headers.get("X-Gl-W"), h = +r.headers.get("X-Gl-H");
       const buf = await r.arrayBuffer();
       const bmp = await createImageBitmap(new ImageData(new Uint8ClampedArray(buf), w, h));
@@ -469,7 +478,7 @@
       showStats();
       settle();
     } catch (_) {
-      // leave the previous image
+      fitFailed(); // leave the previous image
     }
   }
 
@@ -730,7 +739,7 @@
     canvas.setPointerCapture(e.pointerId);
     const p = pt(e);
     if (!gest) {
-      gest = { samples: [], zoomed: zoomed() };
+      gest = { samples: [], zoomed: zoomed(), chrome: chromeShown() }; // chrome: showing before this touch
       stopAnim();
       clearTimeout(settleTimer);
       if (tapTimer) { clearTimeout(tapTimer); tapTimer = 0; } // a second tap is on its way
@@ -786,7 +795,7 @@
     });
     lastTap = kind === "tap" ? { t: now, x: p.x, y: p.y } : null;
     if (kind === "tap") {
-      tapTimer = setTimeout(() => { tapTimer = 0; showChrome(!chromeShown()); }, TAP_WAIT_MS);
+      tapTimer = setTimeout(() => { tapTimer = 0; showChrome(!g.chrome); }, TAP_WAIT_MS);
       if (S.slide) animate(null, 0, 120);
     } else if (kind === "double-tap") {
       zoomToggleAt(p.x, p.y);
@@ -838,6 +847,8 @@
       if (!backArmed) { history.pushState({ glViewer: 1 }, ""); backArmed = true; }
     } else {
       abortAll();
+      clearTimeout(settleTimer);
+      abortSharp();
       stopAnim();
       resetTouch();
       if (backArmed) { backArmed = false; history.back(); }
@@ -855,6 +866,8 @@
       backArmed = true;
     } else {
       abortAll();
+      clearTimeout(settleTimer);
+      abortSharp();
       stopAnim();
       resetTouch();
       $("viewer").hidden = true;

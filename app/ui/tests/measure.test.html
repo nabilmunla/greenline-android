@@ -60,15 +60,23 @@
             used: [], next_label: 0, recovered: [], records: 0, summary: "[]",
             marks: { first_view_ms: 1000, first_view_labels: ["f00"], tile_ms: 1000, refill_ms: 1000, page_ms: 100, peak_mb: 1024 },
           }, state || {}));
-        case "measure_plan": // no tiles, no refill, no spread pages: the run goes straight from the first view to the walk
-          return Promise.resolve({ zoom: 4, tiles: [], refill: [], pages: [], view_x0: 0, view_y0: 0 });
+        case "measure_plan": // default: no tiles, no refill, no spread pages: the run goes straight from the first view to the walk
+          return Promise.resolve(st.plan || { zoom: 4, tiles: [], refill: [], pages: [], view_x0: 0, view_y0: 0 });
         case "measure_step":
           return Promise.resolve({ rss_mb: 100, hwm_mb: 120, direct: false });
-        case "show_page": // never answered with an image: the test emits the events it wants
+        case "show_page":
+          // As the engine: a page other than the last one shown cancels the old page's work first
+          // (gl-cancelled {doc}). Its fit image only when the test sets st.autoImages; else the test
+          // emits the events it wants.
+          if (args.page !== st.lastPage) st.emit("gl-cancelled", { doc: 7 });
+          st.lastPage = args.page;
+          if (st.autoImages) st.emit("gl-image", { doc: 7, page: args.page, kind: "fit", id: 10 + args.page, list_ms: 1, total_ms: 2, pt_w: 600, pt_h: 800 });
           return Promise.resolve(true);
         case "measure_start":
+          st.lastPage = 0; // the first view shows page 0
           return Promise.resolve({ doc: 7, pages: 3, fit_width: 400, since_fd_ms: 5 });
-        case "measure_end":
+        case "measure_end": // st.endDelay: a slow app, so a page that leaves too early is seen
+          return new Promise((r) => setTimeout(() => r(true), st.endDelay || 0));
         case "close_doc":
         case "cancel":
           return Promise.resolve(true);
@@ -173,6 +181,43 @@
     await test("DS2.6 #5: no recover_error (or an empty one) shows nothing", () => withMeasure(async (m) => {
       ok(m.$("recovered").hidden, "no note");
     }, { recover_error: "" }));
+
+    // ---------------------------------------------------------------- DS3.3
+    const fv = (kind, id) => ({ doc: 7, page: 0, kind: kind, id: id, list_ms: 1, total_ms: 2, pt_w: 600, pt_h: 800 });
+
+    await test("DS3.3 #1: a 3-page run is not ended by the engine's own page-change cancel", () => withMeasure(async (m) => {
+      m.fake.plan = { zoom: 4, tiles: [], refill: [], pages: [1, 2], view_x0: 0, view_y0: 0 };
+      m.fake.autoImages = true;
+      m.$("run").click();
+      await sleep(80);
+      eq(m.fake.cmds("measure_start").length, 1, "run started");
+      m.fake.emit("gl-image", fv("lowres", 1));
+      m.fake.emit("gl-image", fv("fit", 2));
+      await sleep(300);
+      const pagesDone = m.fake.cmds("measure_step").map((c) => JSON.parse(c.args.step)).filter((s) => s.step === "page").map((s) => s.page);
+      eq(JSON.stringify(pagesDone), "[1,2]", "one page step per plan page");
+      const ends = m.fake.cmds("measure_end");
+      eq(ends.length, 1, "measure_end called once");
+      eq(ends[0].args.cancelled, false, "not a cancel");
+      ok(m.$("log").textContent.indexOf("Cancelled") < 0, "log does not say Cancelled");
+      ok(m.$("err").hidden, "no error line");
+    }));
+
+    await test("DS3.3 #6: Back mid-run ends the run (measure_end cancelled, then close_doc) before the page leaves", () => withMeasure(async (m) => {
+      m.fake.endDelay = 300;
+      let seen = null;
+      m.win.addEventListener("pagehide", () => { seen = m.fake.calls.map((c) => c.cmd + (c.cmd === "measure_end" ? ":" + c.args.cancelled : "")); });
+      m.$("run").click();
+      await sleep(80);
+      eq(m.fake.cmds("measure_start").length, 1, "run started");
+      m.$("back").click();
+      await sleep(1000);
+      ok(seen !== null, "the page left");
+      const iEnd = seen.indexOf("measure_end:true");
+      const iClose = seen.indexOf("close_doc");
+      ok(iEnd >= 0, "measure_end {cancelled: true} before leaving (seen: " + seen.join(",") + ")");
+      ok(iClose > iEnd, "then close_doc before leaving (seen: " + seen.join(",") + ")");
+    }));
   }
 
   run().then(() => {

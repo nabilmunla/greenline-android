@@ -302,6 +302,28 @@
     eq(t.length, 16);
   });
 
+  // ---- DS3.4 #2: a huge visible range gives no tile list; #3: pinch with the fingers ending on one spot ----
+  test("DS3.4 #2: visibleTiles of a 566,929 x 113,386 pt page at fit, level 4, is empty (over 4096 tiles)", function () {
+    var w = 566929, h = 113386;
+    var v = M.clampOffset({ s: M.fitScale(w, h, VW, VH), ox: 0, oy: 0 }, w, h, VW, VH);
+    eq(M.visibleTiles(v, VW, VH, 4, w, h).length, 0);
+  });
+  test("DS3.4 #2: A0 (2383.94 x 3370.39 pt) at fit, level 4, still gives 140 tiles", function () {
+    var w = 2383.94, h = 3370.39;
+    var v = M.clampOffset({ s: M.fitScale(w, h, VW, VH), ox: 0, oy: 0 }, w, h, VW, VH);
+    eq(M.visibleTiles(v, VW, VH, 4, w, h).length, 140);
+  });
+  test("DS3.4 #3: pinch with the fingers ending on one spot keeps the scale and stays finite", function () {
+    var v = M.pinch({ s: 3, ox: 100, oy: 100 }, pt(150, 400), pt(250, 400), pt(200, 400), pt(200, 400));
+    ok(isFinite(v.ox) && isFinite(v.oy), "finite: " + v.s + ", " + v.ox + ", " + v.oy);
+    eq(v.s, 3);
+  });
+  test("DS3.4 #3: pinchClamped with the fingers ending on one spot stays finite (841.89 x 595.276 pt, 480 x 800)", function () {
+    var lim = { ptW: 841.89, ptH: 595.276, viewW: 480, viewH: 800, fit: 0.5701457435056837, max: 16 };
+    var v = M.pinchClamped({ s: 3, ox: 100, oy: 100 }, pt(150, 400), pt(250, 400), pt(200, 400), pt(200, 400), lim);
+    ok(isFinite(v.s) && isFinite(v.ox) && isFinite(v.oy), "finite: " + v.s + ", " + v.ox + ", " + v.oy);
+  });
+
   // ---- classify: tap / double-tap ----
   test("classify tap: tiny move, short", function () {
     eq(M.classify(one([[0, 100, 100], [60, 102, 101], [90, 102, 101]]), st({})), "tap");

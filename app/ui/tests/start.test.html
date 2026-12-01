@@ -345,6 +345,60 @@
       });
     });
 
+    // DS3.10: a fake viewer whose picker and Recent opens stay open until the test ends them; any other open
+    // while one is held answers null (busy), as GLViewer.open does.
+    function heldOpen() {
+      const h = { pending: null };
+      h.open = (s) => {
+        if (s.kind === "incoming") return { error: "E_NONE" };
+        if (h.pending) return null;
+        return new Promise((res) => { h.pending = res; });
+      };
+      h.end = (answer) => { const r = h.pending; h.pending = null; r(answer); };
+      return h;
+    }
+    // Starts a held open with first(p), then taps the second Recent row: the short note must show.
+    async function tapWhileOpening(p, h, first) {
+      await first(p);
+      ok(h.pending, "the first open is running");
+      ok(p.$("smsg").hidden, "no message before the second tap");
+      await p.click(p.rows()[1].querySelector(".pick"));
+      ok(p.visible(p.$("smsg")), "a note is shown");
+      eq(p.$("smsg_t").textContent, "Still opening...", "short note, no file name");
+      ok(p.$("smsg_act").hidden, "the note has no button");
+    }
+
+    await test("DS3.10: a tap on another file while one is opening shows a short note; it goes when the open ends", () => {
+      const h = heldOpen();
+      return withPage({ recents: R(3), open: h.open }, async (p) => {
+        await tapWhileOpening(p, h, (q) => q.click(q.rows()[0].querySelector(".pick")));
+        h.end({ pages: 3 });
+        await sleep(60);
+        ok(p.$("smsg").hidden, "the note is gone");
+      });
+    });
+
+    await test("DS3.10: the note also goes when the open ends quietly (picker cancelled)", () => {
+      const h = heldOpen();
+      return withPage({ recents: R(3), open: h.open }, async (p) => {
+        await tapWhileOpening(p, h, (q) => q.click(q.$("open_pdf")));
+        h.end({ error: "E_PICK_CANCELLED" });
+        await sleep(60);
+        ok(p.$("smsg").hidden, "the note is gone");
+      });
+    });
+
+    await test("DS3.10: an open that ends with an error shows its message in place of the note", () => {
+      const h = heldOpen();
+      return withPage({ recents: R(3), open: h.open }, async (p) => {
+        await tapWhileOpening(p, h, (q) => q.click(q.rows()[0].querySelector(".pick")));
+        h.end({ error: "E_OPEN_FAILED" });
+        await sleep(60);
+        ok(p.visible(p.$("smsg")), "message visible");
+        eq(p.$("smsg_t").textContent, "Couldn't open this PDF.");
+      });
+    });
+
     await test("incoming error shows a friendly message", () => withPage({
       recents: [], open: (s) => (s.kind === "incoming" ? { error: "E_OPEN_FAILED" } : { pages: 1 }),
     }, async (p) => {
