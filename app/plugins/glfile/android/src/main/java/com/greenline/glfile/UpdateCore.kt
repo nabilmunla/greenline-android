@@ -64,5 +64,41 @@ object UpdateCore {
     /** The downloaded APK may be installed only if it is signed by exactly the installed certificates. */
     fun sameSigners(installed: Set<String>, apk: Set<String>): Boolean = installed.isNotEmpty() && installed == apk
 
+    /** Overall time allowed for the whole APK download (per-read timeout is 30 s; this stops a trickle). */
+    const val DOWNLOAD_DEADLINE_MS = 10L * 60 * 1000
+
+    /** Overall time allowed for the release check (a 1 MB cap at most). */
+    const val API_DEADLINE_MS = 60L * 1000
+
+    /**
+     * Copy [input] to [out] until the end, enforcing a size cap and an overall deadline.
+     * Throws [Rejected] E_UPDATE_SIZE when more than [cap] bytes arrive; E_UPDATE_NETWORK when [deadlineMs]
+     * have passed since the start (measured by [now], in ms). [progress] gets the running byte count.
+     * Returns the byte count.
+     */
+    fun pump(
+        input: java.io.InputStream,
+        out: java.io.OutputStream,
+        cap: Long,
+        deadlineMs: Long,
+        now: () -> Long,
+        progress: (Long) -> Unit = {},
+    ): Long {
+        val start = now()
+        var n = 0L
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            if (now() - start > deadlineMs) throw Rejected("E_UPDATE_NETWORK")
+            val k = input.read(buf)
+            if (k < 0) break
+            if (now() - start > deadlineMs) throw Rejected("E_UPDATE_NETWORK")
+            n += k
+            if (n > cap) throw Rejected("E_UPDATE_SIZE")
+            out.write(buf, 0, k)
+            progress(n)
+        }
+        return n
+    }
+
     fun hex(b: ByteArray): String = b.joinToString("") { "%02x".format(it.toInt() and 0xff) }
 }

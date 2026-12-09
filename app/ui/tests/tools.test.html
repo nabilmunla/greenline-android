@@ -1,0 +1,1843 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>tools tests</title>
+<style>
+  body { font: 14px/1.4 monospace; margin: 12px; }
+  .pass { color: #0a7d2c; }
+  .fail { color: #c00; font-weight: bold; }
+  #result { font-size: 20px; font-weight: bold; margin: 12px 0; }
+  #stage { position: absolute; left: -10000px; top: 0; }
+</style>
+</head>
+<body>
+<h3>Tool mode and gestures (task TL.8: tools.js on its own, and the real viewer.js in ../index.html with the honest edit / layer fake, synthetic pages)</h3>
+<div id="result">RUNNING</div>
+<ul id="log"></ul>
+<div id="stage"></div>
+<script src="../mgeom.js"></script>
+<script src="../tools.js"></script>
+<script src="fakes.js"></script>
+<script>
+// What this drives: (1) GLTools (tools.js, no DOM) with a fake geometry and the fake backend; (2) the real viewer.js in
+// an iframe of ../index.html (start.js left out) with a stub window.__TAURI__ like viewer.test.html (page n is a flat
+// colour with four tinted quadrants, a 600 x 800 pt page), a fake clock (requestAnimationFrame and performance.now are
+// stepped by the test) and GLFakes.makeBackend() as the tool backend. Fingers are synthetic PointerEvents with ids.
+// Page 600 x 800 pt at 360 x 800 px: fit scale 0.6, the page covers x 0..360, y 160..640 (screen = (X * 0.6, 160 + Y * 0.6)).
+(function () {
+  "use strict";
+  const log = document.getElementById("log");
+  const stage = document.getElementById("stage");
+  let failures = 0, total = 0;
+
+  function ok(c, m) { if (!c) throw new Error(m || "assertion failed"); }
+  function eq(a, b, m) { if (a !== b) throw new Error((m || "values differ") + ": got " + JSON.stringify(a) + ", want " + JSON.stringify(b)); }
+  function near(a, b, tol, m) { if (!(Math.abs(a - b) <= tol)) throw new Error((m || "near") + ": got " + a + ", want " + b + " +-" + tol); }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function test(name, fn) {
+    total++;
+    const li = document.createElement("li");
+    try {
+      await fn();
+      li.className = "pass";
+      li.textContent = "PASS " + name;
+    } catch (e) {
+      failures++;
+      li.className = "fail";
+      li.textContent = "FAIL " + name + " -- " + (e && e.message ? e.message : e);
+    }
+    log.appendChild(li);
+  }
+
+  let cachedHtml = null;
+  function indexHtml() {
+    if (cachedHtml === null) {
+      const x = new XMLHttpRequest();
+      x.open("GET", "../index.html", false);
+      x.send();
+      cachedHtml = x.responseText;
+    }
+    return cachedHtml;
+  }
+
+  const IW = 150, IH = 200;
+  function pageImage(pg) {
+    const a = new Uint8ClampedArray(IW * IH * 4);
+    for (let y = 0; y < IH; y++) {
+      for (let x = 0; x < IW; x++) {
+        const i = (y * IW + x) * 4;
+        a[i] = 50 + 60 * pg;
+        a[i + 1] = x < IW / 2 ? 60 : 160;
+        a[i + 2] = y < IH / 2 ? 60 : 160;
+        a[i + 3] = 255;
+      }
+    }
+    return a.buffer;
+  }
+
+  function makeStub(pages) {
+    const V = { t: 1000, q: [], n: 0, errors: [], shown: [], listeners: {}, invokes: [], holdImg: null };
+    V.raf = (cb) => { V.q.push([++V.n, cb]); return V.n; };
+    V.caf = (id) => { V.q = V.q.filter((e) => e[0] !== id); };
+    V.now = () => V.t;
+    V.step = (ms) => { V.t += ms; const q = V.q; V.q = []; for (const e of q) e[1](V.t); };
+    V.invoke = (cmd, args) => {
+      V.invokes.push(cmd);
+      switch (cmd) {
+        case "open_picked":
+          return Promise.resolve({ doc: 1, pages: pages, open_ms: 5, size_mb: 1, seekable: true, kind: "pdf" });
+        case "show_page":
+          V.shown.push(args.page);
+          setTimeout(() => {
+            const f = V.listeners["gl-image"];
+            if (f) f({ payload: { doc: 1, page: args.page, kind: "fit", id: args.page + 1, pt_w: 600, pt_h: 800 } });
+          }, 0);
+          return Promise.resolve(true);
+        case "close_doc":
+        case "cancel":
+          return Promise.resolve(true);
+        case "drop_sharp":
+          return Promise.resolve(null);
+        default:
+          return Promise.reject(new Error("unknown command"));
+      }
+    };
+    V.tauri = {
+      core: { invoke: V.invoke, convertFileSrc: () => "http://gl.localhost/" },
+      event: { listen: (name, cb) => { V.listeners[name] = cb; return Promise.resolve(() => {}); } },
+    };
+    V.fetch = async (url) => {
+      const m = /img\?id=(\d+)/.exec(String(url));
+      const none = { status: 204, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) };
+      if (!m) return none;
+      if (V.holdImg) await V.holdImg;
+      const buf = pageImage(+m[1] - 1);
+      return {
+        status: 200,
+        headers: { get: (k) => (k === "X-Gl-W" ? String(IW) : k === "X-Gl-H" ? String(IH) : null) },
+        arrayBuffer: async () => buf,
+      };
+    };
+    return V;
+  }
+
+  const HEAD = "window.__TAURI__=parent.__V.tauri;window.fetch=parent.__V.fetch;" +
+    "window.requestAnimationFrame=parent.__V.raf;window.cancelAnimationFrame=parent.__V.caf;" +
+    "window.performance.now=parent.__V.now;" +
+    "history.pushState=function(){};history.back=function(){};" +
+    "window.addEventListener('error',function(e){parent.__V.errors.push('error: '+e.message);});" +
+    "window.addEventListener('unhandledrejection',function(e){parent.__V.errors.push('rejection: '+(e.reason&&e.reason.message||e.reason));});";
+
+  // o: { width, height, pages, backend (options of GLFakes.makeBackend), holdImg }
+  async function openViewer(o) {
+    o = o || {};
+    const V = makeStub(o.pages || 3);
+    if (o.holdImg) V.holdImg = new Promise((r) => { V.releaseImg = r; });
+    window.__V = V;
+    try { localStorage.removeItem("gl.prefs"); } catch (_) { /* ignore */ }
+    const width = o.width || 360, height = o.height || 800;
+    const iframe = document.createElement("iframe");
+    iframe.style.cssText = "border:0;display:block;background:#888;width:" + width + "px;height:" + height + "px";
+    stage.appendChild(iframe);
+    const base = new URL("../", location.href).href;
+    const head = '<head><base href="' + base + '"><script>' + HEAD + "<\/script>";
+    const html = indexHtml().replace('<script src="start.js"><\/script>', "").replace("<head>", () => head);
+    const d = iframe.contentDocument;
+    d.open();
+    d.write(html);
+    d.close();
+    const w = iframe.contentWindow;
+    for (let i = 0; i < 150 && !(w.GLViewer && w.GLPrefs); i++) await sleep(20);
+    if (!(w.GLViewer && w.GLPrefs)) throw new Error("viewer.js did not load");
+    const B = GLFakes.makeBackend(o.backend);
+    w.GLViewer.setToolBackend(B);
+    const p = { V, B, iframe, win: w, doc: w.document, W: width, H: height };
+    p.$ = (id) => w.document.getElementById(id);
+    p.canvas = p.$("canvas");
+    p.canvas.setPointerCapture = () => {};
+    p.ctx = p.canvas.getContext("2d");
+    p.done = () => iframe.remove();
+    p.tm = () => w.GLViewer.tools;
+    p.snap = () => w.GLViewer.tools.snapshot();
+    p.rgb = (x, y) => {
+      V.step(0);
+      const dpr = w.devicePixelRatio || 1;
+      return Array.from(p.ctx.getImageData(Math.round(x * dpr), Math.round(y * dpr), 1, 1).data);
+    };
+    const isRed = (c) => c[0] > 170 && c[1] < 100 && c[2] < 100;
+    const isBlue = (c) => c[2] > 170 && c[0] < 100 && c[1] < 100;
+    p.red = (x, y) => isRed(p.rgb(x, y));
+    p.blue = (x, y) => isBlue(p.rgb(x, y));
+    p.idle = () => { for (let i = 0; i < 80; i++) { V.step(16); if (!V.q.length) break; } };
+    p.shows = async () => {
+      let c = [];
+      for (let i = 0; i < 100; i++) {
+        c = p.rgb(width / 2, height / 2);
+        if (c[0] !== 58 || c[1] !== 58) return;
+        await sleep(10);
+      }
+      throw new Error("page never drawn");
+    };
+    p.page = () => w.GLViewer.current().page;
+    p.ev = (type, id, x, y) => p.canvas.dispatchEvent(new w.PointerEvent(type, {
+      pointerId: id, pointerType: "touch", isPrimary: id === 1, bubbles: true, cancelable: true, clientX: x, clientY: y,
+    }));
+    p.down = (x, y, id) => p.ev("pointerdown", id || 1, x, y);
+    p.move = (x, y, ms, id) => { V.t += ms === undefined ? 20 : ms; p.ev("pointermove", id || 1, x, y); };
+    p.up = (x, y, id) => { V.t += 20; p.ev("pointerup", id || 1, x, y); };
+    p.drag = (a, b, ms) => {
+      ms = ms || 120;
+      p.down(a[0], a[1]);
+      for (let i = 1; i <= 6; i++) p.move(a[0] + (b[0] - a[0]) * i / 6, a[1] + (b[1] - a[1]) * i / 6, ms / 6);
+      p.up(b[0], b[1]);
+    };
+    p.tap = (x, y) => { p.down(x, y); V.t += 40; p.ev("pointerup", 1, x, y); };
+    p.zoomIn = () => { p.tap(180, 370); V.t += 100; p.tap(180, 370); p.idle(); };
+    p.enter = () => { p.$("v_tool").click(); };
+    p.back = () => p.win.dispatchEvent(new p.win.PopStateEvent("popstate"));
+    // The last edit step the backend got: its first op's data.
+    p.lastData = () => { const c = B.calls.edit; return c[c.length - 1].ops[0].data; };
+    await w.GLViewer.open({ kind: "picker" }, 0);
+    if (!o.holdImg) await p.shows();
+    return p;
+  }
+  async function withViewer(o, fn) {
+    const p = await openViewer(o);
+    try {
+      await fn(p);
+      eq(p.V.errors.join(" | "), "", "script errors in the page");
+    } finally { p.done(); }
+  }
+
+  // Controls the finger could hit: buttons / inputs that are shown, opaque enough and take touches.
+  function visibleControls(p) {
+    const out = [];
+    const effOpacity = (el) => { let o = 1; for (let e = el; e && e.nodeType === 1; e = e.parentElement) o *= +p.win.getComputedStyle(e).opacity; return o; };
+    for (const b of p.doc.querySelectorAll("#viewer button, #viewer input")) {
+      if (b.closest("[hidden]")) continue;
+      const cs = p.win.getComputedStyle(b), r = b.getBoundingClientRect();
+      if (!r.width || !r.height || cs.visibility === "hidden" || cs.pointerEvents === "none" || effOpacity(b) < 0.1) continue;
+      out.push({ id: b.id || b.dataset.tool || b.className, el: b, r });
+    }
+    return out;
+  }
+  const gapBetween = (a, b) => Math.max(0, a.left - b.right, b.left - a.right, a.top - b.bottom, b.top - a.bottom);
+
+  // A fake geometry for tools.js on its own: the 360 x 800 case above.
+  function geom(extra) {
+    return Object.assign({
+      ready: () => true,
+      page: () => 0,
+      scale: () => 0.6,
+      size: () => [600, 800],
+      toPage: (x, y) => [x / 0.6, (y - 160) / 0.6],
+    }, extra || {});
+  }
+
+  async function run() {
+    // ================================================================ tools.js on its own
+    await test("loupePos: on a 5 x 5 grid at 360 x 800, 412 x 915 and 915 x 412 the loupe stays 8 px inside the screen and never covers the finger", () => {
+      ok(window.GLTools && GLTools.loupePos, "GLTools.loupePos exists");
+      let n = 0;
+      for (const [vw, vh] of [[360, 800], [412, 915], [915, 412]]) {
+        for (let i = 0; i < 5; i++) {
+          for (let j = 0; j < 5; j++) {
+            const x = Math.round(vw * i / 4), y = Math.round(vh * j / 4);
+            const L = GLTools.loupePos(x, y, vw, vh);
+            const at = vw + "x" + vh + " finger (" + x + "," + y + ") loupe " + JSON.stringify(L);
+            eq(L.size, 96, "size " + at);
+            ok(L.x >= 8 && L.y >= 8 && L.x + L.size <= vw - 8 && L.y + L.size <= vh - 8, "8 px inside the screen: " + at);
+            const near24 = x > L.x - 24 && x < L.x + L.size + 24 && y > L.y - 24 && y < L.y + L.size + 24;
+            ok(!near24, "finger (and its 24 px blob) not under the loupe: " + at);
+            n++;
+          }
+        }
+      }
+      eq(n, 75);
+      const a = GLTools.loupePos(180, 500, 360, 800);
+      eq(a.cy, 420, "centred 80 px above the finger");
+      const b = GLTools.loupePos(100, 100, 360, 800);
+      near(b.cy, 100, 0.01, "within 150 px of the top it moves beside the finger");
+      ok(b.cx > 100, "left half: it goes to the right, away from the nearer edge");
+      const c = GLTools.loupePos(300, 100, 360, 800);
+      ok(c.cx < 300, "right half: it goes to the left");
+    });
+
+    await test("lockPoint: 0 / 45 / 90 degrees from the previous point", () => {
+      ok(window.GLTools && GLTools.lockPoint, "GLTools.lockPoint exists");
+      const prev = [100, 100];
+      const h = GLTools.lockPoint(prev, [250, 130]);
+      near(h[0], 250, 1e-9); near(h[1], 100, 1e-9, "close to horizontal: locked flat");
+      const v = GLTools.lockPoint(prev, [110, -40]);
+      near(v[0], 100, 1e-9, "close to vertical: locked straight up"); near(v[1], -40, 1e-9);
+      const d = GLTools.lockPoint(prev, [200, 160]);
+      near(d[0] - 100, d[1] - 100, 1e-9, "45 degrees: equal legs");
+      near(Math.hypot(d[0] - 100, d[1] - 100), (100 + 60) / Math.SQRT2 * 1, 1e-6, "projected length");
+      const e = GLTools.lockPoint(prev, [60, 140]);
+      near(e[0] - 100, -(e[1] - 100), 1e-9, "45 degrees the other way");
+    });
+
+    await test("machine: pen strokes are thinned (0.5 screen px) and capped at 5,000 points; a single tap is no stroke", () => {
+      ok(window.GLTools, "GLTools exists");
+      const B = GLFakes.makeBackend();
+      const m = GLTools.create({ geom: geom({ size: () => [20000, 20000] }), backend: () => B });
+      m.enter();
+      eq(m.snapshot().tool, "pen", "pen is the first tool");
+      eq(m.begin(1, 100, 300, 0), true, "a stroke starts");
+      for (let i = 1; i <= 10; i++) m.move(1, 100 + 0.3 * i, 300, i * 5); // 0.3 px steps: thinned
+      for (let i = 1; i <= 6000; i++) m.move(1, 103 + i, 300 + (i % 2), 100 + i * 5);
+      m.up(1, 6103, 301, 40000);
+      eq(B.calls.edit.length, 1, "one edit step");
+      const ink = B.calls.edit[0].ops[0].data.ink;
+      eq(ink.length, 1, "one stroke");
+      eq(ink[0].length, 5000, "capped at 5,000 points");
+      near(ink[0][4999][0], 6103 / 0.6, 1e-6, "the lift point is the last point");
+      // Thinning: the ten 0.3 px moves (3 px in all) leave about 6 points, not 11.
+      const B2 = GLFakes.makeBackend();
+      const m2 = GLTools.create({ geom: geom(), backend: () => B2 });
+      m2.enter();
+      m2.begin(1, 100, 300, 0);
+      for (let i = 1; i <= 10; i++) m2.move(1, 100 + 0.3 * i, 300, i * 5);
+      m2.up(1, 103, 300, 100);
+      const pts = B2.calls.edit[0].ops[0].data.ink[0];
+      ok(pts.length >= 3 && pts.length <= 8, "thinned to " + pts.length + " points");
+      // A tap with the pen: nothing to send.
+      const B3 = GLFakes.makeBackend();
+      const m3 = GLTools.create({ geom: geom(), backend: () => B3 });
+      m3.enter();
+      m3.begin(1, 100, 300, 0);
+      m3.up(1, 100, 300, 40);
+      eq(B3.calls.edit.length, 0, "a tap draws nothing");
+    });
+
+    await test("machine: a pending shape is kept until a layer with revision >= the edit's revision arrives", async () => {
+      ok(window.GLTools, "GLTools exists");
+      const B = GLFakes.makeBackend({ editDelay: 30 });
+      const m = GLTools.create({ geom: geom(), backend: () => B });
+      m.enter();
+      m.begin(1, 100, 300, 0); m.move(1, 200, 300, 40); m.up(1, 300, 300, 80);
+      eq(m.snapshot().pending, 1, "pending at once, revision not known yet");
+      m.layerArrived(0, 5);
+      eq(m.snapshot().pending, 1, "a layer before the edit has its revision cannot release it");
+      await sleep(80);
+      eq(m.snapshot().liveRev, 1, "revision 1");
+      m.layerArrived(0, 0);
+      eq(m.snapshot().pending, 1, "a layer with an older revision keeps it");
+      m.layerArrived(1, 1);
+      eq(m.snapshot().pending, 1, "a layer of another page keeps it");
+      m.layerArrived(0, 1);
+      eq(m.snapshot().pending, 0, "released by revision 1");
+    });
+
+    await test("machine: Back closes the sheet, then the open shape, then tool mode, then nothing (the viewer takes zoom and exit)", () => {
+      ok(window.GLTools, "GLTools exists");
+      const B = GLFakes.makeBackend();
+      const m = GLTools.create({ geom: geom(), backend: () => B });
+      eq(m.back(), null, "not in tool mode: nothing to close");
+      m.enter();
+      m.setTool("polyline");
+      m.begin(1, 100, 300, 0); m.up(1, 100, 300, 30);
+      m.begin(1, 200, 400, 100); m.up(1, 200, 400, 130);
+      eq(m.snapshot().draft.pts.length, 2, "two points placed");
+      m.openSheet("tool");
+      eq(m.back(), "sheet");
+      eq(m.snapshot().sheet, null);
+      eq(m.back(), "shape");
+      eq(m.snapshot().draft, null, "the open shape is gone");
+      eq(m.snapshot().on, true);
+      eq(m.back(), "tool");
+      eq(m.snapshot().on, false);
+      eq(m.back(), null);
+    });
+
+    // ================================================================ the viewer in tool mode
+    await test("the pencil enters tool mode: the top bar, pill and pencil go, a bar of 5 buttons shows; Done leaves; Save and Share appear after a markup", () => withViewer({}, async (p) => {
+      ok(p.$("v_tool"), "the pencil button exists");
+      eq(p.$("v_tool").disabled, false, "enabled once the fit image is there");
+      ok(p.$("v_save") && p.$("v_share"), "Save and Share sit in the top bar");
+      ok(p.$("v_save").hidden && p.$("v_share").hidden, "hidden until there is a markup");
+      p.enter();
+      await sleep(350);
+      eq(p.snap().on, true, "tool mode on");
+      const ids = visibleControls(p).map((c) => c.id);
+      ok(ids.every((i) => /^t_/.test(i)), "only bar buttons show: " + ids.join(","));
+      ok(ids.length <= 5 && ids.length >= 4, "at most 5 buttons: " + ids.join(","));
+      ok(p.$("viewer").classList.contains("bare"), "the other chrome is hidden");
+      eq(p.snap().tool, "pen", "arms the pen the first time");
+      // Draw one stroke, leave, and look at the view mode again.
+      p.drag([60, 300], [300, 300]);
+      await sleep(40);
+      p.$("t_done").click();
+      await sleep(350);
+      eq(p.snap().on, false, "Done leaves tool mode");
+      ok(!p.$("viewer").classList.contains("bare"), "the chrome is back");
+      ok(!p.$("v_save").hidden && !p.$("v_share").hidden, "Save and Share show now");
+      ok(p.$("v_tool").classList.contains("dirty"), "the pencil carries the unsaved-markup dot");
+      // With Save and Share in, the top bar still fits 360 px and every control is 48 px and 8 px from the next.
+      // (the bar fades in with a CSS transition, which headless Edge's virtual time does not run in step
+      // with the timers: some runs measured it at opacity 0. The fade is not what is tested here.)
+      const still = p.doc.createElement("style");
+      still.textContent = "* { transition: none !important; }";
+      p.doc.head.appendChild(still);
+      p.$("vbar").dispatchEvent(new p.win.PointerEvent("pointerdown", { bubbles: true }));
+      await sleep(50);
+      const after = visibleControls(p);
+      const why = (id) => { const e = p.$(id), cs = p.win.getComputedStyle(e), r = e.getBoundingClientRect(); return id + " hidden=" + e.hidden + " vis=" + cs.visibility + " pe=" + cs.pointerEvents + " op=" + cs.opacity + " w=" + r.width + " bar.op=" + p.win.getComputedStyle(p.$("vbar")).opacity + " cls=" + p.$("viewer").className; };
+      ok(after.some((c) => c.id === "v_save") && after.some((c) => c.id === "v_share"), "Save and Share are shown: " + after.map((c) => c.id).join(",") + " | " + why("v_save"));
+      for (const c of after) ok(c.r.left >= 0 && c.r.right <= 360 && c.r.width >= 48 && c.r.height >= 48, c.id + " fits: " + JSON.stringify(c.r));
+      for (let i = 0; i < after.length; i++) for (let j = i + 1; j < after.length; j++) ok(gapBetween(after[i].r, after[j].r) >= 8, after[i].id + " / " + after[j].id + " too close");
+    }));
+
+    await test("tools are off until the sheet's fit image has arrived", () => withViewer({ holdImg: true }, async (p) => {
+      await sleep(60);
+      eq(p.$("v_tool").disabled, true, "the pencil is disabled while the sheet is being read");
+      p.$("v_tool").click();
+      eq(p.snap().on, false, "tool mode cannot start");
+      p.V.releaseImg();
+      await p.shows();
+      await sleep(30);
+      eq(p.$("v_tool").disabled, false, "enabled when the image is in");
+      p.enter();
+      eq(p.snap().on, true);
+    }));
+
+    await test("in tool mode one finger draws: an Ink step in page points, the stroke on screen at once, the page does not change", () => withViewer({}, async (p) => {
+      p.enter();
+      p.down(60, 300);
+      p.move(120, 300); p.move(180, 300); p.move(240, 300); p.move(300, 300);
+      eq(p.snap().drawing, true, "drawing");
+      ok(p.red(180, 300), "the stroke is on screen while the finger is down: " + p.rgb(180, 300));
+      p.up(300, 300);
+      ok(p.red(180, 300), "and after the lift, before the engine answers");
+      eq(p.page(), 0, "page");
+      eq(p.V.shown.join(","), "0", "no show_page");
+      eq(p.B.calls.edit.length, 1, "one edit step");
+      const step = p.B.calls.edit[0];
+      eq(step.ops.length, 1);
+      eq(step.ops[0].op, "add");
+      eq(step.ops[0].page, 0);
+      eq(step.ops[0].name, "", "the engine names it");
+      const d = step.ops[0].data;
+      eq(d.kind, "Ink");
+      eq(d.ink.length, 1, "one stroke");
+      const pts = d.ink[0];
+      near(pts[0][0], 100, 0.01, "first point x in page points"); near(pts[0][1], (300 - 160) / 0.6, 0.01, "first point y");
+      near(pts[pts.length - 1][0], 500, 0.01, "last point x");
+      ok(d.width > 4.9 && d.width < 5.1, "3 screen px at scale 0.6 is 5 pt: " + d.width);
+      eq(d.opacity, 1); eq(d.fill, null); eq(d.arrow, false); eq(d.cloud, false);
+      ok(d.color.every((v) => v >= 0 && v <= 1) && d.color.length === 3, "colour is RGB 0..1");
+    }));
+
+    await test("in tool mode swipe and double-tap do nothing (no page change, no zoom, no chrome, no mark)", () => withViewer({}, async (p) => {
+      p.enter();
+      await sleep(350);
+      const before = [p.rgb(90, 250).join(), p.rgb(270, 500).join()];
+      p.drag([180, 560], [180, 330]);           // would be a swipe up: next page
+      p.idle();
+      await sleep(30);
+      eq(p.page(), 0, "no page change");
+      eq(p.V.shown.join(","), "0", "no show_page");
+      p.tap(180, 370); p.V.t += 100; p.tap(180, 370); // would be a double-tap: zoom to 400 %
+      p.idle();
+      await sleep(320);
+      eq(p.rgb(90, 250).join(), before[0], "no zoom (1)");
+      eq(p.rgb(270, 500).join(), before[1], "no zoom (2)");
+      ok(p.$("viewer").classList.contains("bare"), "a tap does not bring the chrome back");
+      eq(p.snap().on, true, "still in tool mode");
+      eq(p.B.calls.edit.length, 1, "the swipe was a pen stroke, the taps drew nothing");
+      eq(p.lastData().ink[0].length >= 2, true);
+    }));
+
+    await test("a second finger within 150 ms cancels the stroke and the two fingers pan", () => withViewer({}, async (p) => {
+      p.zoomIn();                      // 400 %, the page centre under (180,370)
+      p.enter();
+      ok(p.rgb(210, 300)[1] > 110, "right half (green channel high) at (210,300) before the pan");
+      p.down(100, 300, 1);
+      p.move(104, 300, 50, 1);
+      p.V.t += 50;                     // 100 ms after the first finger
+      p.down(200, 300, 2);
+      eq(p.snap().drawing, false, "the stroke is cancelled");
+      for (let i = 1; i <= 6; i++) {
+        p.move(100 + 10 * i, 300, 16, 1);
+        p.move(200 + 10 * i, 300, 0, 2);
+      }
+      p.up(160, 300, 1); p.up(260, 300, 2);
+      p.idle();
+      eq(p.B.calls.edit.length, 0, "nothing was sent");
+      eq(p.snap().pending, 0, "nothing pending");
+      ok(p.rgb(210, 300)[1] < 110, "the view panned 60 px right: (210,300) is now the left half: " + p.rgb(210, 300));
+      // The finger left behind after one lifts must not start a stroke either.
+      p.down(100, 300, 1); p.V.t += 60; p.down(200, 300, 2);
+      p.up(100, 300, 1);
+      p.move(220, 320, 20, 2); p.move(240, 340, 20, 2);
+      p.up(240, 340, 2);
+      eq(p.B.calls.edit.length, 0, "still nothing sent");
+    }));
+
+    await test("a second finger after 150 ms is ignored: the stroke goes on and is kept", () => withViewer({}, async (p) => {
+      p.enter();
+      p.down(60, 300, 1);
+      p.move(110, 300, 50, 1);
+      p.V.t += 200;                    // 250 ms after the first finger
+      p.down(250, 500, 2);
+      eq(p.snap().drawing, true, "still drawing");
+      p.move(200, 300, 20, 1);
+      p.move(260, 520, 20, 2);        // the extra finger is ignored
+      p.move(300, 300, 20, 1);
+      p.up(300, 300, 1);
+      p.up(260, 520, 2);
+      eq(p.B.calls.edit.length, 1, "the stroke was kept");
+      const pts = p.lastData().ink[0];
+      ok(pts.every((q) => Math.abs(q[1] - (300 - 160) / 0.6) < 0.01), "all points on the first finger's line");
+    }));
+
+    await test("the bar is at opacity 0 and takes no touches while a finger draws, and comes back on lift", () => withViewer({}, async (p) => {
+      // The headless run does not advance CSS transitions (virtual time): look at the end states.
+      const st = p.doc.createElement("style");
+      st.textContent = "* { transition: none !important; }";
+      p.doc.head.appendChild(st);
+      p.enter();
+      await sleep(50);
+      const bar = p.$("tbar");
+      ok(+p.win.getComputedStyle(bar).opacity > 0.9, "the bar shows before the touch");
+      p.down(60, 300); p.move(120, 300);
+      await sleep(400);
+      eq(+p.win.getComputedStyle(bar).opacity, 0, "faded out (viewer class " + p.$("viewer").className + ", transition " + p.win.getComputedStyle(bar).transition + ")");
+      eq(p.win.getComputedStyle(bar).pointerEvents, "none", "no touches");
+      p.up(120, 300);
+      await sleep(400);
+      ok(+p.win.getComputedStyle(bar).opacity > 0.9, "back after the lift");
+      eq(p.win.getComputedStyle(bar).pointerEvents !== "none", true);
+    }));
+
+    await test("a cancelled pointer (the system took the touch) drops the stroke", () => withViewer({}, async (p) => {
+      p.enter();
+      p.down(60, 300); p.move(150, 300); p.move(240, 300);
+      p.ev("pointercancel", 1, 240, 300);
+      eq(p.snap().drawing, false);
+      eq(p.B.calls.edit.length, 0, "nothing sent");
+      eq(p.snap().pending, 0);
+      p.V.step(0);
+      ok(!p.red(150, 300), "no stroke left on screen");
+    }));
+
+    await test("the point lands where the loupe's cross was on lift (and the loupe is on the canvas while the finger is down)", () => withViewer({}, async (p) => {
+      p.enter();
+      p.tm().setTool("line");
+      const before = p.rgb(0, 0).join();
+      p.down(150, 400);
+      p.move(180, 380); p.move(200, 350);
+      const L = p.tm().loupe();
+      ok(L, "a loupe while the finger is down");
+      near(L.cross[0], 200 / 0.6, 0.01, "the cross is the page point under the finger (x)");
+      near(L.cross[1], (350 - 160) / 0.6, 0.01, "(y)");
+      eq(L.pos.size, 96);
+      near(L.pos.cy, 350 - 80, 0.01, "80 px above the finger");
+      const c = p.rgb(L.pos.x + 1, L.pos.cy);
+      ok(c[0] > 225 && c[1] > 225 && c[2] > 225, "the loupe ring is drawn at its left edge: " + c);
+      const cross = L.cross.slice();
+      p.up(200, 350);
+      eq(p.tm().loupe(), null, "the loupe is gone after the lift");
+      const s = p.snap();
+      eq(s.draft.pts.length, 1, "one point placed");
+      eq(s.draft.pts[0][0], cross[0], "placed exactly where the cross was (x)");
+      eq(s.draft.pts[0][1], cross[1], "(y)");
+      eq(p.B.calls.edit.length, 0, "no edit with one point");
+      // Second point: the Line step.
+      p.down(280, 600); p.move(300, 560);
+      const L2 = p.tm().loupe();
+      p.up(300, 560);
+      eq(p.B.calls.edit.length, 1, "the line is complete");
+      const d = p.lastData();
+      eq(d.kind, "Line");
+      eq(d.arrow, false);
+      eq(d.points[0][0], cross[0]); eq(d.points[0][1], cross[1]);
+      eq(d.points[1][0], L2.cross[0], "second point where its cross was"); eq(d.points[1][1], L2.cross[1]);
+      eq(p.snap().draft, null, "no open shape after a complete line");
+      p.tm().setTool("arrow");
+      p.tap(100, 300); p.tap(250, 300);
+      eq(p.lastData().kind, "Line"); eq(p.lastData().arrow, true, "arrow");
+      p.tm().setTool("rect");
+      p.tap(300, 500); p.tap(100, 300);
+      const r = p.lastData();
+      eq(r.kind, "Square");
+      ok(r.rect[0] < r.rect[2] && r.rect[1] < r.rect[3], "rect is x0 < x1, y0 < y1 whichever corner came first");
+      p.tm().setTool("cloud");
+      p.tap(100, 300); p.tap(250, 400);
+      eq(p.lastData().kind, "Polygon", "a cloud is a Polygon through the four corners"); eq(p.lastData().cloud, true, "cloud");
+      eq(p.lastData().points.length, 4);
+    }));
+
+    await test("the 0 / 45 / 90 lock puts the cross (and the point) on the angle from the previous point", () => withViewer({}, async (p) => {
+      p.enter();
+      p.tm().setTool("line");
+      p.tm().setLock(true);
+      p.tap(100, 300);
+      const P0 = p.snap().draft.pts[0];
+      p.down(250, 330);                // 11 degrees off flat
+      p.move(250, 330);
+      const L = p.tm().loupe();
+      near(L.cross[1], P0[1], 1e-6, "locked flat: same y");
+      near(L.cross[0], 250 / 0.6, 1e-6, "x follows the finger");
+      p.up(250, 330);
+      const d = p.lastData();
+      near(d.points[1][1], d.points[0][1], 1e-6, "the saved line is flat");
+      p.tm().setLock(false);
+      p.tap(100, 300); p.tap(250, 330);
+      ok(Math.abs(p.lastData().points[1][1] - p.lastData().points[0][1]) > 10, "without the lock it is not");
+    }));
+
+    await test("the drawn shape stays on screen until a layer with its revision arrives, then the layer shows", () => withViewer({ backend: { tint: [0, 0, 1], editDelay: 400 } }, async (p) => {
+      p.enter();
+      // First stroke: layers held, so the UI's own drawing carries it.
+      p.B.holdLayers();
+      p.drag([60, 300], [300, 300]);
+      await sleep(30);
+      eq(p.snap().pending, 1, "pending while the engine has not answered");
+      ok(p.red(180, 300), "own drawing on screen");
+      await sleep(500);                // the edit is applied (rev 1); the layer request is held
+      eq(p.snap().liveRev, 1);
+      eq(p.snap().pending, 1, "still pending: the layer has not arrived");
+      ok(p.red(180, 300), "still the UI's own drawing");
+      ok(p.B.calls.layer.length >= 1, "a layer was asked for");
+      eq(p.B.calls.layer[p.B.calls.layer.length - 1].rev, 1, "asking for revision 1");
+      p.B.releaseLayers();
+      await sleep(80);
+      eq(p.snap().pending, 0, "released");
+      ok(p.blue(180, 300), "the layer (engine colour) is what shows now: " + p.rgb(180, 300));
+      // Second stroke with a slow edit: a layer that comes back with the OLD revision must not release it.
+      p.drag([60, 400], [300, 400]);
+      await sleep(260);                // past the 150 ms settle: a layer is asked for and answered at revision 1
+      eq(p.snap().liveRev, 1, "edit 2 not applied yet");
+      eq(p.snap().pending, 1, "old-revision layer did not release the shape");
+      ok(p.red(180, 400), "own drawing still carries it");
+      await sleep(500);
+      eq(p.snap().liveRev, 2);
+      eq(p.snap().pending, 0, "released by the layer with revision 2");
+      ok(p.blue(180, 400), "second stroke now from the layer");
+    }));
+
+    await test("when the engine refuses an edit the drawn shape goes and a short message shows", () => withViewer({ backend: { editFail: true } }, async (p) => {
+      p.enter();
+      p.drag([60, 300], [300, 300]);
+      eq(p.snap().pending, 1, "pending at once");
+      ok(p.red(180, 300));
+      await sleep(60);
+      eq(p.snap().pending, 0, "dropped");
+      ok(!p.red(180, 300), "no stroke left on screen");
+      eq(p.snap().liveRev, 0);
+      eq(p.snap().canUndo, false);
+      ok(!p.$("vmsg").hidden && p.$("vmsg_t").textContent.length > 0, "a message shows");
+    }));
+
+    await test("Back closes the sheet, then the open shape, then tool mode, then zoom, then the viewer", () => withViewer({}, async (p) => {
+      p.zoomIn();
+      // (150,500) is the top half of the page at 400 % (the page's middle line is at y 570) and the bottom half at fit.
+      const probe = () => p.rgb(150, 500).join();
+      const zoomedPx = probe();
+      p.enter();
+      p.tm().setTool("polyline");
+      p.tap(100, 300); p.tap(200, 400);
+      eq(p.snap().draft.pts.length, 2, "two points of an open shape");
+      p.$("t_tool").click();
+      eq(p.snap().sheet, "tool", "the picker is open");
+      ok(!p.$("tsheet").hidden, "sheet shown");
+      p.back();
+      eq(p.snap().sheet, null, "1: sheet closed");
+      ok(p.$("tsheet").hidden, "sheet hidden");
+      eq(p.snap().draft && p.snap().draft.pts.length, 2, "shape still open");
+      eq(p.snap().on, true);
+      p.back();
+      eq(p.snap().draft, null, "2: open shape closed");
+      eq(p.snap().on, true, "still in tool mode");
+      p.back();
+      eq(p.snap().on, false, "3: tool mode off");
+      eq(probe(), zoomedPx, "still zoomed in");
+      ok(!p.$("viewer").hidden, "viewer still open");
+      p.back();
+      p.idle();
+      ok(probe() !== zoomedPx, "4: back to fit");
+      ok(!p.$("viewer").hidden, "viewer still open");
+      p.back();
+      ok(p.$("viewer").hidden, "5: the viewer closes");
+    }));
+
+    await test("the picker picks a tool and closes itself; the swatch picks a colour and closes itself", () => withViewer({}, async (p) => {
+      p.enter();
+      p.$("t_tool").click();
+      eq(p.snap().sheet, "tool");
+      const cells = Array.from(p.doc.querySelectorAll("#tsheet [data-tool]")).filter((b) => !b.closest("[hidden]"));
+      eq(cells.map((b) => b.dataset.tool).join(","), "pen,line,arrow,rect,cloud,text,note,select", "the markup tools");
+      cells.find((b) => b.dataset.tool === "line").click();
+      eq(p.snap().tool, "line");
+      eq(p.snap().sheet, null, "closed");
+      ok(/line/i.test(p.$("t_tool").textContent + p.$("t_tool").getAttribute("aria-label")), "the button names the tool");
+      p.$("t_swatch").click();
+      eq(p.snap().sheet, "swatch");
+      const sw = Array.from(p.doc.querySelectorAll("#tsheet [data-color]")).filter((b) => !b.closest("[hidden]"));
+      ok(sw.length >= 4, "colours: " + sw.length);
+      sw[2].click();
+      eq(p.snap().sheet, null, "closed");
+      p.tap(100, 300); p.tap(250, 300);
+      const col = p.lastData().color;
+      eq(col.join(), p.snap().color.join(), "the next line has the picked colour");
+      ok(col.join() !== [0.86, 0.15, 0.15].join(), "not the default colour");
+      // A touch on the drawing while a sheet is open closes it and draws nothing.
+      p.$("t_tool").click();
+      eq(p.snap().sheet, "tool");
+      p.tap(120, 320);
+      eq(p.snap().sheet, null, "touch outside closes the sheet");
+      eq(p.snap().draft, null, "and places no point");
+    }));
+
+    await test("Finish ends a polyline (PolyLine step), Undo asks the engine, Redo takes the Finish place", () => withViewer({}, async (p) => {
+      p.enter();
+      p.tm().setTool("polyline");
+      p.tap(100, 300); p.tap(200, 350); p.tap(300, 330);
+      eq(p.$("t_ctx").textContent.trim(), "Finish", "Finish shows with an open shape");
+      p.$("t_ctx").click();
+      eq(p.B.calls.edit.length, 1);
+      const d = p.lastData();
+      eq(d.kind, "PolyLine");
+      eq(d.points.length, 3);
+      eq(p.snap().draft, null);
+      await sleep(40);
+      eq(p.snap().canUndo, true);
+      eq(p.snap().canRedo, false);
+      eq(p.win.getComputedStyle(p.$("t_ctx")).visibility, "hidden", "the context button is empty");
+      p.$("t_undo").click();
+      await sleep(60);
+      eq(p.B.calls.undo, 1, "undo asked of the engine");
+      eq(p.snap().canRedo, true);
+      eq(p.$("t_ctx").textContent.trim(), "Redo", "Redo takes the place");
+      eq(p.win.getComputedStyle(p.$("t_ctx")).visibility, "visible");
+      p.$("t_ctx").click();
+      await sleep(60);
+      eq(p.B.calls.redo, 1);
+      eq(p.B.st.items.length, 1, "back in the engine's list");
+      // Undo with an open shape takes the last point back (nothing goes to the engine).
+      p.tap(100, 300); p.tap(200, 350);
+      p.$("t_undo").click();
+      eq(p.snap().draft.pts.length, 1, "last point taken back");
+      eq(p.B.calls.undo, 1, "the engine was not asked");
+    }));
+
+    // ================================================================ markup tools (TL.9)
+    // A geometry at a known zoom and offset: screen (x, y) is page point (ox + x / scale, oy + y / scale).
+    const geomAt = (scale, ox, oy) => geom({ scale: () => scale, toPage: (x, y) => [ox + x / scale, oy + y / scale] });
+    const mk = (kind, o) => Object.assign({
+      kind, rect: [0, 0, 0, 0], points: [], ink: [], color: [0.86, 0.15, 0.15], fill: null, width: 1.5, opacity: 1,
+      arrow: false, arrow_start: false, cloud: false, text: "", font_size: 12, measure: null,
+    }, o);
+    const lineData = (a, b, o) => mk("Line", Object.assign({ rect: [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])], points: [a, b] }, o));
+    let clock = 0;
+    const tapAt = (m, x, y) => { clock += 500; m.begin(1, x, y, clock); return m.up(1, x, y); };
+    const dragAt = (m, a, b) => {
+      clock += 500;
+      m.begin(1, a[0], a[1], clock);
+      for (let i = 1; i <= 6; i++) m.move(1, a[0] + (b[0] - a[0]) * i / 6, a[1] + (b[1] - a[1]) * i / 6);
+      return m.up(1, b[0], b[1]);
+    };
+    const BLUE = () => GLTools.COLORS[2].rgb;
+    const lastOp = (B) => B.calls.edit[B.calls.edit.length - 1].ops[0];
+
+    await test("markup tools: each tool sends the expected step (kind, points in page space at zoom 2 offset (100, 200), width 3 screen px in points, colour)", async () => {
+      ok(window.GLTools, "GLTools exists");
+      const want = (B, kind, n) => {
+        eq(B.calls.edit.length, n, "edit steps after " + kind);
+        const step = B.calls.edit[n - 1];
+        eq(step.ops.length, 1, kind + ": one op"); eq(step.ops[0].op, "add", kind + ": add"); eq(step.ops[0].page, 0, kind + ": page"); eq(step.ops[0].name, "", kind + ": engine names it");
+        const d = step.ops[0].data;
+        eq(d.kind, kind, "kind"); eq(d.color.join(), BLUE().join(), kind + ": colour"); eq(d.opacity, 1, kind + ": opacity"); eq(d.fill, null, kind + ": fill");
+        return d;
+      };
+      const B = GLFakes.makeBackend();
+      const m = GLTools.create({ geom: geomAt(2, 100, 200), backend: () => B });
+      m.enter();
+      m.setColor(BLUE());
+      // pen: screen (20,40) -> (60,40) -> (100,80) is page (110,220) -> (130,220) -> (150,240)
+      m.setTool("pen");
+      m.begin(1, 20, 40, 0); m.move(1, 60, 40); m.move(1, 100, 80); m.up(1, 100, 80);
+      let d = want(B, "Ink", 1);
+      eq(JSON.stringify(d.ink), "[[[110,220],[130,220],[150,240]]]", "ink points in page space"); near(d.width, 1.5, 1e-9, "pen width 3 px at zoom 2");
+      m.setTool("line"); tapAt(m, 20, 40); tapAt(m, 100, 80);
+      d = want(B, "Line", 2);
+      eq(JSON.stringify(d.points), "[[110,220],[150,240]]", "line points"); eq(d.arrow, false); near(d.width, 1.5, 1e-9, "line width");
+      m.setTool("arrow"); tapAt(m, 20, 40); tapAt(m, 100, 80);
+      d = want(B, "Line", 3);
+      eq(d.arrow, true, "arrow"); eq(d.arrow_start, false); eq(JSON.stringify(d.points), "[[110,220],[150,240]]"); near(d.width, 1.5, 1e-9);
+      m.setTool("rect"); tapAt(m, 100, 80); tapAt(m, 20, 40);
+      d = want(B, "Square", 4);
+      eq(JSON.stringify(d.rect), "[110,220,150,240]", "rect, corners in any order"); near(d.width, 1.5, 1e-9);
+      m.setTool("cloud"); tapAt(m, 20, 40); tapAt(m, 100, 80);
+      d = want(B, "Polygon", 5);
+      eq(d.cloud, true, "cloud"); eq(JSON.stringify(d.points), "[[110,220],[150,220],[150,240],[110,240]]", "the four corners"); eq(JSON.stringify(d.rect), "[110,220,150,240]"); near(d.width, 1.5, 1e-9);
+      // text box: a tap places it, the text comes from the sheet
+      m.setTool("text");
+      tapAt(m, 20, 40);
+      eq(B.calls.edit.length, 5, "nothing is sent before the text is in");
+      ok(m.snapshot().text, "the text sheet is open");
+      eq(m.submitText("Check level").ok, true);
+      d = want(B, "FreeText", 6);
+      eq(d.text, "Check level"); near(d.font_size, 6, 1e-9, "12 screen px at zoom 2 is 6 pt");
+      near(d.rect[0], 110, 1e-9); near(d.rect[1], 220, 1e-9); ok(d.rect[2] - d.rect[0] > 20 && d.rect[3] - d.rect[1] > 3, "a box with some size: " + d.rect.join());
+      eq(m.snapshot().text, null, "the text sheet closed");
+      m.setTool("note");
+      tapAt(m, 20, 40);
+      eq(m.submitText("Slab level?").ok, true);
+      d = want(B, "Text", 7);
+      eq(d.text, "Slab level?"); eq(JSON.stringify(d.rect), "[110,220,130,240]", "the note icon is 20 x 20 pt");
+    });
+
+    await test("markup tools: width is 3 screen px at any zoom (0.6 and 2.4 -> 5 pt and 1.25 pt), pen and line alike", () => {
+      for (const [sc, w] of [[0.6, 5], [2.4, 1.25]]) {
+        const B = GLFakes.makeBackend();
+        const m = GLTools.create({ geom: geomAt(sc, 0, 0), backend: () => B });
+        m.enter();
+        m.begin(1, 50, 50, 0); m.move(1, 120, 60); m.up(1, 200, 90);
+        near(B.calls.edit[0].ops[0].data.width, w, 1e-9, "pen at " + sc);
+        m.setTool("line"); tapAt(m, 50, 50); tapAt(m, 200, 90);
+        near(B.calls.edit[1].ops[0].data.width, w, 1e-9, "line at " + sc);
+        m.setTool("cloud"); tapAt(m, 50, 50); tapAt(m, 200, 90);
+        near(B.calls.edit[2].ops[0].data.width, w, 1e-9, "cloud at " + sc);
+      }
+    });
+
+    await test("markup tools: a pen stroke of 3,000 samples is thinned to at most 5,000 points and at least 5x fewer", () => {
+      const B = GLFakes.makeBackend();
+      const m = GLTools.create({ geom: geomAt(1, 0, 0), backend: () => B });
+      m.enter();
+      m.begin(1, 100, 300, 0);
+      for (let i = 1; i < 3000; i++) m.move(1, 100 + 0.08 * i, 300 + (i % 2) * 0.01, i * 4); // a slow, dense digitiser: 0.08 px apart
+      m.up(1, 100 + 0.08 * 2999, 300, 12000);
+      eq(B.calls.edit.length, 1);
+      const n = B.calls.edit[0].ops[0].data.ink[0].length;
+      ok(n >= 2 && n <= 5000, "at most 5,000 points: " + n);
+      ok(n * 5 <= 3000, "at least 5x fewer than the 3,000 samples: " + n);
+      // 3,000 samples that are far apart are all kept (below the cap).
+      const B2 = GLFakes.makeBackend();
+      const m2 = GLTools.create({ geom: geomAt(1, 0, 0), backend: () => B2 });
+      m2.enter();
+      m2.begin(1, 0, 300, 0);
+      for (let i = 1; i < 3000; i++) m2.move(1, 2 * i, 300 + (i % 2) * 40, i * 4);
+      m2.up(1, 6000, 300, 12000);
+      const n2 = B2.calls.edit[0].ops[0].data.ink[0].length;
+      ok(n2 >= 2999 && n2 <= 5000, "spread-out samples are kept, within the cap: " + n2);
+    });
+
+    await test("select: a tap picks the markup under the finger from annots(page) (in-file {obj} and session {name}), the topmost wins, a miss clears; the pen does not select", async () => {
+      const B = GLFakes.makeBackend();
+      B.seed([{ page: 0, data: lineData([150, 300], [250, 300]) }, { page: 0, data: mk("Square", { rect: [300, 400, 400, 500] }) },
+        { page: 0, data: mk("FreeText", { rect: [100, 600, 200, 640], text: "hello", font_size: 12 }) }]);
+      const m = GLTools.create({ geom: geomAt(2, 100, 200), backend: () => B });
+      m.enter();
+      tapAt(m, 200, 200); await sleep(15);
+      eq(m.snapshot().selected, null, "the pen tool does not select");
+      m.setTool("select");
+      eq(tapAt(m, 200, 200), "tap"); await sleep(15);              // page (200, 300): on the line
+      ok(m.snapshot().selected, "the line is selected");
+      eq(JSON.stringify(m.snapshot().selected.id), '{"obj":7}', "the in-file markup is addressed by object number");
+      ok(B.calls.annots.length >= 1 && B.calls.annots[0] === 0, "annots(page) was asked for the page");
+      tapAt(m, 200, 222); await sleep(15);                         // 22 px off the line: inside the 24 px reach
+      eq(JSON.stringify(m.snapshot().selected && m.snapshot().selected.id), '{"obj":7}', "a finger 22 px off still hits");
+      tapAt(m, 200, 260); await sleep(15);                         // 60 px off: a miss
+      eq(m.snapshot().selected, null, "a miss clears the selection");
+      tapAt(m, 400, 500); await sleep(15);                         // page (300, 450): on the rectangle's edge
+      eq(JSON.stringify(m.snapshot().selected && m.snapshot().selected.id), '{"obj":8}', "the rectangle");
+      tapAt(m, 500, 500); await sleep(15);                         // inside the selected rectangle's handle: it stays selected
+      eq(JSON.stringify(m.snapshot().selected && m.snapshot().selected.id), '{"obj":8}', "a tap on the handle keeps the selection");
+      tapAt(m, 20, 700); await sleep(15);                          // far away: a miss
+      eq(m.snapshot().selected, null);
+      tapAt(m, 500, 500); await sleep(15);                         // page (350, 450): inside an unfilled rectangle
+      eq(m.snapshot().selected, null, "inside an unfilled rectangle is a miss");
+      tapAt(m, 100, 840); await sleep(15);                         // page (150, 620): inside the text box
+      eq(JSON.stringify(m.snapshot().selected && m.snapshot().selected.id), '{"obj":9}', "the text box");
+      // A markup drawn in this session lies on top of the in-file line: it wins, and is addressed by name.
+      m.setTool("line"); tapAt(m, 100, 200); tapAt(m, 300, 200); await sleep(15);
+      m.setTool("select");
+      tapAt(m, 200, 200); await sleep(15);
+      const id = m.snapshot().selected && m.snapshot().selected.id;
+      ok(id && /^gl-[0-9a-f]{16}$/.test(id.name || ""), "the newer markup wins: " + JSON.stringify(id));
+      // Back deselects before it leaves tool mode.
+      eq(m.back(), "shape"); eq(m.snapshot().selected, null); eq(m.snapshot().on, true);
+    });
+
+    await test("select: the handles are at least 48 px, at any zoom, even for a tiny markup", async () => {
+      for (const sc of [0.25, 0.6, 2]) {
+        const B = GLFakes.makeBackend();
+        B.seed([{ page: 0, data: mk("Text", { rect: [400, 100, 420, 120], text: "n" }) }, { page: 0, data: lineData([100, 300], [300, 300]) }]);
+        const m = GLTools.create({ geom: geomAt(sc, 0, 0), backend: () => B });
+        m.enter(); m.setTool("select");
+        for (const [P, w] of [[[410, 110], 20 * sc], [[200, 300], 200 * sc]]) {
+          tapAt(m, P[0] * sc, P[1] * sc); await sleep(15);
+          const s = m.selection();
+          ok(s && s.handles.length >= 1, "a selection with handles at zoom " + sc);
+          for (const h of s.handles) ok(h.w >= 48 && h.h >= 48, "handle " + h.w + " x " + h.h + " at zoom " + sc);
+          ok(s.handles[0].w >= w + 47.9, "the handle covers the markup");
+        }
+      }
+    });
+
+    await test("select: dragging a selected markup sends one Change with the moved points; a tiny drag or a drag off the handle sends nothing; undo and redo of the move", async () => {
+      const B = GLFakes.makeBackend();
+      B.seed([{ page: 0, data: lineData([150, 300], [250, 300], { width: 2 }) }]);
+      const m = GLTools.create({ geom: geomAt(2, 100, 200), backend: () => B });
+      m.enter(); m.setTool("select");
+      tapAt(m, 200, 200); await sleep(15);
+      // During the drag nothing is sent; the machine previews the moved markup.
+      m.begin(1, 200, 200, 9000); m.move(1, 230, 225); m.move(1, 260, 250);
+      eq(B.calls.edit.length, 0, "nothing sent while the finger is down");
+      const pv = m.preview();
+      ok(pv && pv.kind === "Line", "a moved preview");
+      near(pv.points[0][0], 180, 1e-9, "preview x"); near(pv.points[0][1], 325, 1e-9, "preview y");
+      m.up(1, 260, 250);
+      eq(B.calls.edit.length, 1, "one Change step");
+      const op = lastOp(B);
+      eq(B.calls.edit[0].ops.length, 1);
+      eq(op.op, "change"); eq(op.page, 0); eq(JSON.stringify(op.id), '{"obj":7}');
+      eq(JSON.stringify(op.data.points), "[[180,325],[280,325]]", "moved by (30, 25) pt");
+      eq(JSON.stringify(op.data.rect), "[180,325,280,325]");
+      eq(op.data.kind, "Line"); eq(op.data.width, 2, "the rest of the markup is unchanged"); eq(op.data.color.join(), "0.86,0.15,0.15");
+      ok(m.snapshot().selected, "still selected after the move");
+      await sleep(15);
+      eq(JSON.stringify((await B.annots(0))[0].data.points), "[[180,325],[280,325]]", "the engine has it moved");
+      // The handle follows: another drag starts inside the new handle box.
+      dragAt(m, [260, 250], [260, 300]);
+      eq(B.calls.edit.length, 2, "a second drag, a second step");
+      eq(JSON.stringify(lastOp(B).data.points), "[[180,350],[280,350]]");
+      // A tiny drag (under 3 px) and a drag that starts far from the handle send nothing.
+      dragAt(m, [260, 300], [261, 301]);
+      dragAt(m, [20, 700], [60, 760]);
+      eq(B.calls.edit.length, 2, "no step for either");
+      // The move stays on the page.
+      dragAt(m, [260, 300], [260 + 5000, 300]);
+      ok(lastOp(B).data.rect[2] <= 600 + 1e-9 && lastOp(B).data.rect[2] > 590, "kept on the page: " + lastOp(B).data.rect.join());
+      // Undo takes each move back; Redo puts it again.
+      await sleep(15);
+      eq(m.snapshot().canUndo, true);
+      await m.undo(); await m.undo(); await m.undo();
+      eq(JSON.stringify((await B.annots(0))[0].data.points), "[[150,300],[250,300]]", "all three moves undone");
+      eq(m.snapshot().selected, null, "undo clears the selection");
+      await m.redo();
+      eq(JSON.stringify((await B.annots(0))[0].data.points), "[[180,325],[280,325]]", "redo of the first move");
+    });
+
+    await test("select: choosing a colour with a markup selected sends one Change with the new colour (the rest unchanged); undo puts the old colour back", async () => {
+      const B = GLFakes.makeBackend();
+      B.seed([{ page: 0, data: lineData([150, 300], [250, 300]) }]);
+      const m = GLTools.create({ geom: geomAt(2, 100, 200), backend: () => B });
+      m.enter(); m.setTool("select");
+      tapAt(m, 200, 200); await sleep(15);
+      m.setColor(BLUE());
+      eq(B.calls.edit.length, 1, "one step");
+      const op = lastOp(B);
+      eq(op.op, "change"); eq(JSON.stringify(op.id), '{"obj":7}'); eq(op.data.color.join(), BLUE().join());
+      eq(JSON.stringify(op.data.points), "[[150,300],[250,300]]"); eq(op.data.width, 1.5);
+      ok(m.snapshot().selected, "still selected");
+      await sleep(15);
+      eq((await B.annots(0))[0].data.color.join(), BLUE().join());
+      await m.undo();
+      eq((await B.annots(0))[0].data.color.join(), "0.86,0.15,0.15", "the old colour is back");
+      // Nothing selected: a colour choice is only the colour for the next shape.
+      m.setTool("pen"); m.setColor(GLTools.COLORS[3].rgb);
+      eq(B.calls.edit.length, 1, "no step without a selection");
+    });
+
+    await test("select: Delete sends one Delete step (id by name or object number); undo brings the markup back, redo removes it again; a refused Delete keeps it", async () => {
+      const B = GLFakes.makeBackend();
+      B.seed([{ page: 0, data: lineData([150, 300], [250, 300]) }]);
+      const m = GLTools.create({ geom: geomAt(2, 100, 200), backend: () => B });
+      m.enter();
+      m.setTool("rect"); tapAt(m, 100, 200); tapAt(m, 200, 300); await sleep(15);   // a session markup
+      m.setTool("select");
+      const before = JSON.stringify(await B.annots(0));
+      tapAt(m, 260, 200); await sleep(15);                                          // page (230, 300): the in-file line only
+      ok(m.deleteSelected(), "delete returns true with a selection");
+      eq(B.calls.edit.length, 2, "one Delete step (after the one Add)");
+      let op = lastOp(B);
+      eq(JSON.stringify(op), JSON.stringify({ op: "delete", page: 0, id: { obj: 7 } }), "the step");
+      eq(B.calls.edit[1].ops.length, 1);
+      eq(m.snapshot().selected, null, "nothing selected after");
+      eq(m.deleteSelected(), false, "nothing to delete now");
+      await sleep(15);
+      eq((await B.annots(0)).length, 1, "the engine has one markup left");
+      await m.undo();
+      eq(JSON.stringify(await B.annots(0)), before, "undo brings the markup back, same id and data, same place in the order");
+      await m.redo();
+      eq((await B.annots(0)).length, 1, "redo removes it again");
+      await m.undo();
+      eq(JSON.stringify(await B.annots(0)), before, "undo of the redo: back again");
+      // The session markup is addressed by name.
+      tapAt(m, 200, 300); await sleep(15);                                          // page (200, 350): the rectangle's corner
+      eq(m.deleteSelected(), true);
+      eq(B.calls.edit.length, 3);
+      op = lastOp(B);
+      eq(op.op, "delete"); ok(/^gl-[0-9a-f]{16}$/.test(op.id.name || ""), "by name: " + JSON.stringify(op.id));
+      await sleep(15);
+      eq((await B.annots(0)).length, 1);
+      await m.undo();
+      eq(JSON.stringify(await B.annots(0)), before, "the rectangle is back");
+      // The engine refuses a Delete: the markup stays and the machine says so.
+      const B2 = GLFakes.makeBackend({ editFail: (n) => n === 0 });
+      B2.seed([{ page: 0, data: lineData([150, 300], [250, 300]) }]);
+      const m2 = GLTools.create({ geom: geomAt(2, 100, 200), backend: () => B2 });
+      let failed = 0; m2.subscribe((ev) => { if (ev === "failed") failed++; });
+      m2.enter(); m2.setTool("select");
+      tapAt(m2, 200, 200); await sleep(15);
+      m2.deleteSelected(); await sleep(15);
+      eq(failed, 1, "a failure was reported");
+      eq(B2.st.items.length, 1, "the markup is still there");
+      eq(m2.snapshot().canUndo, false, "and there is nothing to undo");
+    });
+
+    await test("text box: Latin text only. Arabic, CJK or emoji show \"Use a comment for this text\" and nothing is sent; accents and smart punctuation pass; a note takes any text", async () => {
+      ok(GLTools.NOT_LATIN === "Use a comment for this text", "the line is exported: " + GLTools.NOT_LATIN);
+      const B = GLFakes.makeBackend();
+      const m = GLTools.create({ geom: geomAt(2, 100, 200), backend: () => B });
+      m.enter(); m.setTool("text");
+      tapAt(m, 20, 40);
+      ok(m.snapshot().text, "the sheet is open");
+      for (const bad of ["مرحبا", "你好", "hello 你好", "ok 😀", "שלום", "Да"]) {
+        m.typeText(bad);
+        eq(m.snapshot().text.error, "Use a comment for this text", "error for " + JSON.stringify(bad));
+        eq(m.snapshot().text.ok, false, "not sendable");
+        const r = m.submitText(bad);
+        eq(r.ok, false, "submit refused");
+        eq(B.calls.edit.length, 0, "nothing sent for " + JSON.stringify(bad));
+        ok(m.snapshot().text, "the sheet stays open");
+      }
+      for (const good of ["Check level", "Café – déjà vu “quoted” €5\nline 2", "Straße Ñ ü"]) {
+        m.typeText(good);
+        eq(m.snapshot().text.error, "", "no error for " + JSON.stringify(good));
+        eq(m.snapshot().text.ok, true);
+      }
+      m.typeText("   "); eq(m.snapshot().text.ok, false, "blank is not sendable"); eq(m.submitText("   ").ok, false); eq(B.calls.edit.length, 0);
+      eq(m.submitText("Café").ok, true);
+      eq(B.calls.edit.length, 1); eq(lastOp(B).data.text, "Café"); eq(lastOp(B).data.kind, "FreeText");
+      // Cancel sends nothing.
+      tapAt(m, 20, 40); m.typeText("abc"); m.cancelText();
+      eq(m.snapshot().text, null); eq(B.calls.edit.length, 1);
+      // Back closes the text sheet first.
+      tapAt(m, 20, 40);
+      eq(m.back(), "sheet"); eq(m.snapshot().text, null); eq(m.snapshot().on, true);
+      // A note (a comment) takes any text.
+      m.setTool("note"); tapAt(m, 20, 40);
+      m.typeText("مرحبا 你好");
+      eq(m.snapshot().text.ok, true, "a note takes Arabic and CJK"); eq(m.snapshot().text.error, "");
+      eq(m.submitText("مرحبا 你好").ok, true);
+      eq(lastOp(B).data.kind, "Text"); eq(lastOp(B).data.text, "مرحبا 你好");
+    });
+
+    await test("viewer: the picker lists text, note and select; Select a markup, recolour it, drag it, Delete it, Undo brings it back (all through the bar and the sheets)", () => withViewer({}, async (p) => {
+      p.B.seed([{ page: 0, data: lineData([100, 300], [500, 300], { width: 5 }) }]);   // screen (60,340) -> (300,340)
+      p.enter();
+      p.$("t_tool").click();
+      const cells = Array.from(p.doc.querySelectorAll("#tsheet [data-tool]")).filter((b) => !b.closest("[hidden]"));
+      ok(["text", "note", "select"].every((t) => cells.some((b) => b.dataset.tool === t)), "tools: " + cells.map((b) => b.dataset.tool).join());
+      cells.find((b) => b.dataset.tool === "select").click();
+      eq(p.snap().tool, "select");
+      eq(p.win.getComputedStyle(p.$("t_ctx")).visibility, "hidden", "no Delete without a selection");
+      const flat = p.rgb(180, 325).join();
+      p.tap(180, 340);
+      await sleep(40);
+      ok(p.snap().selected, "the line is selected");
+      eq(p.$("t_ctx").textContent.trim(), "Delete", "the bar offers Delete");
+      eq(p.win.getComputedStyle(p.$("t_ctx")).visibility, "visible");
+      ok(p.rgb(180, 325).join() !== flat, "the selection shows on the drawing");
+      // Colour: the swatch sheet, one colour.
+      p.$("t_swatch").click();
+      Array.from(p.doc.querySelectorAll("#tsheet [data-color]"))[2].click();
+      eq(p.B.calls.edit.length, 1, "one Change for the colour");
+      eq(p.B.calls.edit[0].ops[0].op, "change");
+      eq(p.B.calls.edit[0].ops[0].data.color.join(), BLUE().join());
+      // Drag it down 60 px: one Change, moved by 100 pt.
+      p.drag([180, 340], [180, 400]);
+      eq(p.B.calls.edit.length, 2, "one Change for the move");
+      eq(p.B.calls.edit[1].ops[0].op, "change");
+      near(p.B.calls.edit[1].ops[0].data.points[0][1], 400, 0.01, "moved down by 60 px = 100 pt");
+      eq(p.B.calls.edit[1].ops[0].data.color.join(), BLUE().join(), "and keeps the new colour");
+      ok(p.snap().selected, "still selected");
+      await sleep(40);
+      // Delete from the bar.
+      p.$("t_ctx").click();
+      eq(p.B.calls.edit.length, 3, "one Delete");
+      eq(p.B.calls.edit[2].ops[0].op, "delete");
+      eq(JSON.stringify(p.B.calls.edit[2].ops[0].id), '{"obj":7}');
+      eq(p.snap().selected, null);
+      await sleep(40);
+      eq(p.B.st.items.length, 0, "gone from the engine");
+      p.$("t_undo").click();
+      await sleep(60);
+      eq(p.B.st.items.length, 1, "undo brought the markup back");
+      eq(JSON.stringify(p.B.st.items[0].data.points[0]), "[100,400]", "where it was before the delete");
+      eq(p.snap().canRedo, true);
+      ok(p.V.errors.length === 0, "no script errors");
+    }));
+
+    await test("viewer: text box through the sheet: tap places it, the sheet opens; Arabic shows the line and Add is off; Latin sends one FreeText step; Back closes the sheet; a note takes Arabic", () => withViewer({}, async (p) => {
+      const fire = (v) => { p.$("t_text").value = v; p.$("t_text").dispatchEvent(new p.win.Event("input", { bubbles: true })); };
+      p.enter();
+      p.tm().setTool("text");
+      p.tap(100, 300);
+      ok(!p.$("tsheet").hidden && !p.$("ttext").hidden, "the text sheet is open");
+      eq(p.B.calls.edit.length, 0, "nothing sent yet");
+      fire("مرحبا");
+      eq(p.$("t_text_err").textContent, "Use a comment for this text");
+      ok(!p.$("t_text_err").hidden, "the line shows");
+      eq(p.$("t_text_ok").disabled, true, "Add is off");
+      p.$("t_text_ok").click();
+      eq(p.B.calls.edit.length, 0, "nothing sent for Arabic");
+      fire("Check level");
+      ok(p.$("t_text_err").hidden || p.$("t_text_err").textContent === "", "the line is gone");
+      eq(p.$("t_text_ok").disabled, false);
+      p.$("t_text_ok").click();
+      eq(p.B.calls.edit.length, 1);
+      const d = p.lastData();
+      eq(d.kind, "FreeText"); eq(d.text, "Check level");
+      near(d.rect[0], 100 / 0.6, 0.01, "box at the tap (x)"); near(d.rect[1], (300 - 160) / 0.6, 0.01, "(y)");
+      near(d.font_size, 20, 0.01, "12 screen px at scale 0.6 = 20 pt");
+      ok(p.$("tsheet").hidden, "the sheet closed");
+      // Back closes the text sheet and keeps tool mode.
+      p.tap(200, 400);
+      ok(!p.$("ttext").hidden, "open again");
+      p.back();
+      ok(p.$("tsheet").hidden, "Back closed the sheet");
+      eq(p.snap().on, true, "still in tool mode");
+      eq(p.B.calls.edit.length, 1, "nothing more sent");
+      // A note takes any text.
+      p.tm().setTool("note");
+      p.tap(200, 400);
+      fire("你好");
+      eq(p.$("t_text_ok").disabled, false, "a note takes CJK");
+      p.$("t_text_ok").click();
+      eq(p.lastData().kind, "Text"); eq(p.lastData().text, "你好");
+      near(p.lastData().rect[2] - p.lastData().rect[0], 20, 1e-6);
+    }));
+
+    // ================================================================ Measure (TL.10)
+    // Numbers below come from the desktop's own functions (see mgeom.test.html): 1:100 is k = 0.0254 / 72 * 100 metres per point.
+    const PT_M = 0.0254 / 72;
+    const SC = (n, extra) => Object.assign({ k: PT_M * n, label: "1:" + n }, extra || {});
+    const GCC100 = { scales: { "*": SC(100) } };
+    const bboxOfPts = (pts) => { const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]); return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; };
+    // An in-file measurement as the engine hands it over.
+    const mseed = (kind, mkind, pts, text, auto, subject) => mk(kind, {
+      rect: bboxOfPts(pts), points: pts, text, font_size: 6, width: 1.5,
+      arrow: mkind === "measure-length", arrow_start: mkind === "measure-length",
+      measure: { kind: mkind, fmt: "{}", size: 6, auto_label: auto, group: "", subject },
+    });
+    // A machine in tool mode with the file's scales read.
+    async function measMachine(o) {
+      o = o || {};
+      const B = GLFakes.makeBackend(o.backend || {});
+      const m = GLTools.create({ geom: o.geom || geomAt(2, 100, 200), backend: () => B });
+      m.enter();
+      await m.scalesLoaded();
+      return { B, m };
+    }
+    const firstStep = (B) => B.calls.edit[0];
+
+    await test("measure: the five measure tools exist (length, polylength, area, perimeter, calibrate) in the measure family; the plain TL.8 shapes are not in it", () => {
+      for (const id of ["m-length", "m-polylength", "m-area", "m-perimeter", "m-calibrate"]) {
+        ok(GLTools.TOOLS[id], id + " exists");
+        eq(GLTools.TOOLS[id].family, "measure", id + " family");
+      }
+      eq(Object.keys(GLTools.TOOLS).filter((k) => GLTools.TOOLS[k].family === "measure").join(), "m-length,m-polylength,m-area,m-perimeter,m-calibrate");
+    });
+
+    await test("measure: each tool sends the expected step (kind, subject, auto_label, label text, size 12 pt at zoom 2 = 6, arrows on a length) at 1:100, and paper mm with no scale", async () => {
+      const { B, m } = await measMachine({ backend: { scales: GCC100 } });
+      const want = (n, kind, subject) => {
+        eq(B.calls.edit.length, n, "edit steps after " + subject);
+        const op = B.calls.edit[n - 1].ops;
+        eq(op.length, 1, subject + ": one op"); eq(op[0].op, "add"); eq(op[0].page, 0); eq(op[0].name, "");
+        eq(op[0].data.kind, kind, subject + ": kind");
+        return op[0].data;
+      };
+      const meas = (mkind, subject) => JSON.stringify({ kind: mkind, fmt: "{}", size: 6, auto_label: true, group: "", subject });
+      // length
+      m.setTool("m-length"); tapAt(m, 20, 40); tapAt(m, 100, 80);
+      let d = want(1, "Line", "Length");
+      eq(JSON.stringify(d.points), "[[110,220],[150,240]]"); eq(d.text, "1.578 m"); eq(d.arrow, true, "arrow"); eq(d.arrow_start, true, "arrow at the start too");
+      eq(JSON.stringify(d.measure), meas("measure-length", "Length")); near(d.font_size, 6, 1e-9, "label 12 pt at zoom 2"); near(d.width, 1.5, 1e-9, "line 3 px"); eq(d.fill, null);
+      // polylength: ends with Finish
+      m.setTool("m-polylength"); tapAt(m, 20, 40); tapAt(m, 100, 80); tapAt(m, 100, 160);
+      eq(m.snapshot().canFinish, true, "Finish is offered after two points");
+      eq(m.finish(), true);
+      d = want(2, "PolyLine", "Polylength");
+      eq(d.points.length, 3); eq(d.text, "2.989 m"); eq(d.arrow, false); eq(d.arrow_start, false); eq(JSON.stringify(d.measure), meas("measure-polylength", "Polylength"));
+      // area: tapping the first point closes it (no fifth point)
+      m.setTool("m-area"); tapAt(m, 20, 40); tapAt(m, 100, 40); tapAt(m, 100, 120); tapAt(m, 20, 120);
+      eq(m.snapshot().canFinish, true);
+      eq(tapAt(m, 20, 40), "done", "a tap on the first point closes the area");
+      d = want(3, "Polygon", "Area");
+      eq(JSON.stringify(d.points), "[[110,220],[150,220],[150,260],[110,260]]", "four corners, not five"); eq(d.text, "1.99 m² · P 5.644 m");
+      eq(JSON.stringify(d.measure), meas("measure-area", "Area")); eq(d.arrow, false); eq(d.cloud, false); eq(JSON.stringify(d.rect), "[110,220,150,260]");
+      eq(m.snapshot().draft, null, "nothing left open");
+      // perimeter: Finish closes it
+      m.setTool("m-perimeter"); tapAt(m, 20, 40); tapAt(m, 100, 40); tapAt(m, 100, 120); tapAt(m, 20, 120);
+      m.finish();
+      d = want(4, "Polygon", "Perimeter");
+      eq(d.text, "5.644 m"); eq(JSON.stringify(d.measure), meas("measure-perimeter", "Perimeter"));
+      // no scale: paper millimetres
+      const n = await measMachine({ backend: { scales: null } });
+      n.m.setTool("m-length"); tapAt(n.m, 20, 40); tapAt(n.m, 100, 80);
+      eq(firstStep(n.B).ops[0].data.text, "15.8 mm (paper)", "paper millimetres");
+      n.m.setTool("m-area"); tapAt(n.m, 20, 40); tapAt(n.m, 100, 40); tapAt(n.m, 100, 120); tapAt(n.m, 20, 120); n.m.finish();
+      eq(n.B.calls.edit[1].ops[0].data.text, "2.0 cm² (paper) · P 56.4 mm (paper)");
+      eq(n.m.snapshot().scale.has, false, "the chip says Set scale");
+    });
+
+    await test("measure: an area closes only with three points or more; a tap on the first point with two is ignored; a tap 48 px away is a new corner", async () => {
+      const { B, m } = await measMachine({ backend: { scales: GCC100 } });
+      m.setTool("m-area");
+      tapAt(m, 20, 40); tapAt(m, 100, 40);
+      eq(tapAt(m, 24, 44), "ignored", "two points: a tap on the first one does nothing");
+      eq(m.snapshot().draft.pts.length, 2); eq(B.calls.edit.length, 0);
+      tapAt(m, 100, 120);
+      eq(tapAt(m, 68, 40), "placed", "48 px from the first point is a corner");
+      eq(m.snapshot().draft.pts.length, 4);
+      eq(tapAt(m, 30, 50), "done", "within 24 px of the first point (14 px) closes");
+      eq(B.calls.edit.length, 1); eq(firstStep(B).ops[0].data.points.length, 4);
+      // a polylength is never closed by a tap on its first point
+      m.setTool("m-polylength"); tapAt(m, 20, 40); tapAt(m, 100, 40); tapAt(m, 100, 120);
+      eq(tapAt(m, 20, 40), "placed", "a polylength goes on");
+      eq(m.snapshot().draft.pts.length, 4);
+    });
+
+    await test("measure: label size is 12 pt as it looks at the zoom, clamped 2-72 pt (zoom 0.1 -> 72, 0.2 -> 60, 2 -> 6, 10 -> 2), and the line stays 3 px", async () => {
+      for (const [z, size] of [[0.1, 72], [0.2, 60], [2, 6], [10, 2], [4, 3]]) {
+        const { B, m } = await measMachine({ geom: geomAt(z, 0, 0), backend: { scales: GCC100 } });
+        m.setTool("m-length"); tapAt(m, 10, 10); tapAt(m, 60, 60);
+        const d = firstStep(B).ops[0].data;
+        near(d.font_size, size, 1e-9, "font_size at zoom " + z); near(d.measure.size, size, 1e-9, "measure.size at zoom " + z); near(d.width, 3 / z, 1e-9, "width at zoom " + z);
+      }
+    });
+
+    await test("measure: a measurement made before the file's scales arrive waits for them (no paper mm by mistake)", async () => {
+      const B = GLFakes.makeBackend({ scales: GCC100, scalesDelay: 60 });
+      const m = GLTools.create({ geom: geomAt(2, 100, 200), backend: () => B });
+      m.enter();
+      m.setTool("m-length"); tapAt(m, 20, 40); tapAt(m, 100, 80);
+      eq(B.calls.edit.length, 0, "nothing sent before the scales are in");
+      await sleep(150);
+      eq(B.calls.edit.length, 1); eq(B.calls.scales, 1, "scales() asked once");
+      eq(firstStep(B).ops[0].data.text, "1.578 m");
+    });
+
+    await test("measure: files from the desktop - a separate up-down scale (ky) and a viewport are honoured when measuring", async () => {
+      const ky = SC(100, { ky: PT_M * 50, labelY: "1:50", rot: 0 });
+      let r = await measMachine({ geom: geomAt(1, 0, 0), backend: { scales: { scales: { "0": ky } } } });
+      r.m.setTool("m-length"); tapAt(r.m, 100, 100); tapAt(r.m, 100, 200);
+      eq(firstStep(r.B).ops[0].data.text, "1.764 m", "up-down counts at 1:50");
+      tapAt(r.m, 100, 100); tapAt(r.m, 200, 100);
+      eq(r.B.calls.edit[1].ops[0].data.text, "3.528 m", "across counts at 1:100");
+      eq(r.m.snapshot().scale.text, "X 1:100 · Y 1:50", "the chip tells both");
+      const gcc = { scales: { "0": SC(100) }, viewports: { "0": [{ rect: [0, 0, 300, 300], scale: SC(20, { rot: 0 }), name: "Detail" }] } };
+      r = await measMachine({ geom: geomAt(1, 0, 0), backend: { scales: gcc } });
+      r.m.setTool("m-length"); tapAt(r.m, 100, 100); tapAt(r.m, 200, 100);
+      eq(firstStep(r.B).ops[0].data.text, "706 mm", "inside the detail: its own scale");
+      tapAt(r.m, 400, 400); tapAt(r.m, 500, 400);
+      eq(r.B.calls.edit[1].ops[0].data.text, "3.528 m", "outside it: the page's");
+    });
+
+    // TL.22: the expected numbers are the desktop's own (mgeom.test.html, rows "turned ...", from gen-tl22.cjs).
+    const shownSize = (rot) => (rot % 180 === 0 ? [600, 800] : [800, 600]);
+    async function turnedMachine(rot, scales, more) {
+      const B = GLFakes.makeBackend(Object.assign({ scales, turns: { 0: rot } }, more || {}));
+      const m = GLTools.create({ geom: Object.assign(geomAt(1, 0, 0), { size: () => shownSize(rot) }), backend: () => B });
+      m.enter();
+      await m.scalesLoaded(); await sleep(0);
+      return { B, m };
+    }
+    const lastText = (B) => B.calls.edit[B.calls.edit.length - 1].ops[0].data.text;
+
+    await test("measure (TL.22): on a page turned 0 / 90 / 180 / 270 a scale whose two directions differ gives the desktop's lengths and areas", async () => {
+      const want = {
+        0: { 0: ["3.528 m", "1.764 m", "5.088 m", "18.67 m² · P 19.403 m"], 90: ["1.764 m", "3.528 m", "6.028 m", "18.67 m² · P 17.639 m"],
+             180: ["3.528 m", "1.764 m", "5.088 m", "18.67 m² · P 19.403 m"], 270: ["1.764 m", "3.528 m", "6.028 m", "18.67 m² · P 17.639 m"] },
+        90: { 0: ["1.764 m", "3.528 m", "6.028 m", "18.67 m² · P 17.639 m"], 90: ["3.528 m", "1.764 m", "5.088 m", "18.67 m² · P 19.403 m"],
+              180: ["1.764 m", "3.528 m", "6.028 m", "18.67 m² · P 17.639 m"], 270: ["3.528 m", "1.764 m", "5.088 m", "18.67 m² · P 19.403 m"] },
+      };
+      for (const setAt of [0, 90]) {
+        const KY = SC(100, { ky: PT_M * 50, labelY: "1:50", rot: setAt });
+        for (const rot of [0, 90, 180, 270]) {
+          const { B, m } = await turnedMachine(rot, { scales: { "0": KY } });
+          const tag = "set at " + setAt + ", page " + rot + ": ";
+          m.setTool("m-length");
+          tapAt(m, 100, 100); tapAt(m, 200, 100); await sleep(0);
+          eq(lastText(B), want[setAt][rot][0], tag + "across");
+          tapAt(m, 100, 100); tapAt(m, 100, 200); await sleep(0);
+          eq(lastText(B), want[setAt][rot][1], tag + "down");
+          tapAt(m, 100, 100); tapAt(m, 220, 260); await sleep(0);
+          eq(lastText(B), want[setAt][rot][2], tag + "slanted");
+          m.setTool("m-area"); tapAt(m, 100, 100); tapAt(m, 300, 100); tapAt(m, 300, 250); tapAt(m, 100, 250); m.finish(); await sleep(0);
+          eq(lastText(B), want[setAt][rot][3], tag + "area");
+          eq(B.calls.turns.join(), "0", tag + "the turn was asked once");
+        }
+      }
+    });
+
+    await test("measure (TL.22): a detail area drawn at turn 0 on a page turned since: the point is turned back as on the desktop", async () => {
+      const gcc = { scales: { "0": SC(100) }, viewports: { "0": [{ rect: [100, 100, 300, 300], scale: SC(20, { ky: PT_M * 10, labelY: "1:10", rot: 0 }), name: "D" }] } };
+      const cases = [[0, [150, 150], "353 mm"], [0, [600, 200], "3.528 m"], [90, [600, 200], "706 mm"], [90, [150, 150], "3.528 m"],
+        [180, [500, 700], "353 mm"], [180, [150, 150], "3.528 m"], [270, [150, 150], "3.528 m"]];
+      for (const [rot, p, txt] of cases) {
+        const { B, m } = await turnedMachine(rot, gcc);
+        m.setTool("m-length"); tapAt(m, p[0], p[1]); tapAt(m, p[0], p[1] + 100); await sleep(0);
+        eq(lastText(B), txt, "page " + rot + " from " + p.join());
+      }
+    });
+
+    await test("measure (TL.22): a measurement waits for the page's turn; a scale set on a turned page keeps that turn", async () => {
+      const KY = SC(100, { ky: PT_M * 50, labelY: "1:50", rot: 0 });
+      const { B, m } = await turnedMachine(90, { scales: { "0": KY } }, { turnsDelay: 60 });
+      m.setTool("m-length"); tapAt(m, 100, 100); tapAt(m, 200, 100);
+      eq(B.calls.edit.length, 0, "nothing sent before the turn is known");
+      await sleep(120);
+      eq(B.calls.edit.length, 1); eq(lastText(B), "1.764 m", "the turned page's number");
+      await m.chooseScale(SC(50));
+      eq(JSON.parse(B.calls.edit[1].ops[0].json)["0"].rot, 90, "the scale remembers turn 90");
+    });
+
+    await test("scale change (TL.22): \"All sheets\" uses each sheet's own turn; a label in a detail of another turn on a sheet not shown is kept", async () => {
+      const PT = PT_M;
+      // page 1 is turned 90 now and its detail was drawn at 90; page 2 is turned 90 but its detail was drawn at 0
+      const det = (rot) => [{ rect: [100, 100, 300, 300], scale: SC(20, { ky: PT * 10, labelY: "1:10", rot }), name: "D" }];
+      const gcc = { scales: { "*": SC(100) }, viewports: { "1": det(90), "2": det(0) } };
+      const B = GLFakes.makeBackend({ scales: gcc, turns: { 0: 0, 1: 90, 2: 90 } });
+      const m = GLTools.create({ geom: Object.assign(geomAt(1, 0, 0), { pages: () => 3 }), backend: () => B });
+      m.enter(); await m.scalesLoaded(); await sleep(0);
+      const inDet = [[150, 150], [150, 250]], outside = [[400, 400], [400, 500]];
+      // the labels the desktop shows now (page 1, turned as its detail: the detail's own scale, X and Y as drawn)
+      const onP1 = GLMGeom.measureValue("measure-length", inDet, GLMGeom.scaleAt(gcc, [null, { w: 800, h: 600, rot: 90 }], 1, 150, 150), {});
+      eq(onP1, "353 mm", "down in the detail counts at 1:10");
+      B.seed([
+        { page: 1, data: mseed("Line", "measure-length", inDet, onP1, true, "Length") },
+        { page: 1, data: mseed("Line", "measure-length", outside, "3.528 m", true, "Length") },
+        { page: 2, data: mseed("Line", "measure-length", inDet, "9.999 m", true, "Length") },
+      ]);
+      m.setScaleWhere("all");
+      const n = await m.chooseScale(SC(50));
+      const ops = B.calls.edit[0].ops;
+      eq(ops.slice(1).map((o) => o.page + ":" + o.data.text).join("|"), "1:1.764 m", "only page 1's label outside the detail is renumbered");
+      eq(n, 1);
+      eq(B.calls.turns.slice().sort().join(), "0,1,2", "each sheet's turn was asked");
+    });
+
+    await test("calibrate: two points 100 pt apart and \"2500\" give k = 0.025 (a bare whole number of 100 or more is millimetres); nothing is sent for a bad length", async () => {
+      const { B, m } = await measMachine({ geom: geomAt(1, 0, 0), backend: { scales: null } });
+      m.setTool("m-calibrate"); tapAt(m, 100, 100); tapAt(m, 200, 100);
+      eq(B.calls.edit.length, 0, "the two points only open the length sheet");
+      let c = m.snapshot().calib;
+      ok(c, "the calibrate sheet is open"); eq(c.page, 0); near(c.paperMm, 100 / 72 * 25.4, 1e-9, "paper length shown"); eq(c.ok, false, "no length typed yet");
+      for (const bad of ["abc", "0", "", "  ", "-5", "1e3"]) eq(m.typeCalibration(bad), false, "bad length " + JSON.stringify(bad));
+      eq(m.typeCalibration("2500"), true); c = m.snapshot().calib;
+      eq(c.read, "mm", "read as millimetres, said so"); eq(c.ok, true);
+      const r = await m.submitCalibration("2500");
+      ok(r !== null, "sent");
+      eq(B.calls.edit.length, 1); eq(firstStep(B).ops.length, 1); eq(firstStep(B).ops[0].op, "set_scales");
+      const sc = JSON.parse(firstStep(B).ops[0].json);
+      eq(Object.keys(sc).join(), "0", "This sheet: the page index");
+      near(sc["0"].k, 0.025, 1e-12, "k = 2.5 m / 100 pt"); eq(sc["0"].label, "Calibrated (≈1:71)"); eq(sc["0"].rot, 0); ok(!sc["0"].imperial, "metric");
+      eq(m.snapshot().calib, null, "the sheet closed"); eq(m.snapshot().scale.text, "Calibrated (≈1:71)", "the chip shows it at once");
+      // metres, with the unit chip: "2.5" m is the same; "2500" m is 25 m per point; All sheets writes the star
+      tapAt(m, 100, 100); tapAt(m, 200, 100);
+      eq(m.typeCalibration("2.5", "m"), true); eq(m.snapshot().calib.read, "");
+      m.setScaleWhere("all");
+      await m.submitCalibration("2.5", "m");
+      eq(Object.keys(JSON.parse(B.calls.edit[1].ops[0].json)).join(), "*"); near(JSON.parse(B.calls.edit[1].ops[0].json)["*"].k, 0.025, 1e-12);
+      tapAt(m, 100, 100); tapAt(m, 200, 100);
+      await m.submitCalibration("2500", "m");
+      near(JSON.parse(B.calls.edit[2].ops[0].json)["*"].k, 25, 1e-9, "2500 m over 100 pt");
+    });
+
+    await test("scale change: auto labels are renumbered in ONE step (set_scales + one Change per auto label), a hand-typed label and other pages are left; one undo takes it all back", async () => {
+      const { B, m } = await measMachine({ backend: { scales: GCC100 } });
+      const A = [[0, 0], [100, 0]], C = [[0, 0], [100, 0], [100, 50], [0, 50]];
+      B.seed([
+        { page: 0, data: mseed("Line", "measure-length", A, "3.528 m", true, "Length") },
+        { page: 0, data: mseed("Line", "measure-length", A, "4.0 m", false, "Length") }, // typed by hand (not the old number; TL.23: the same words as the old number would count as the app's)
+        { page: 0, data: mseed("Polygon", "measure-area", C, "6.22 m² · P 10.583 m", true, "Area") },
+        { page: 0, data: mk("Line", { rect: [0, 0, 100, 0], points: A, text: "note" }) },
+        { page: 1, data: mseed("Line", "measure-length", A, "3.528 m", true, "Length") },
+      ]);
+      const n = await m.chooseScale(SC(50));
+      eq(n, 2, "two measurements renumbered");
+      eq(B.calls.edit.length, 1, "ONE step");
+      const ops = firstStep(B).ops;
+      eq(ops.map((o) => o.op).join(), "set_scales,change,change");
+      const sc = JSON.parse(ops[0].json);
+      eq(Object.keys(sc).sort().join(), "*,0", "This sheet: the page's own entry beside the star");
+      near(sc["0"].k, PT_M * 50, 1e-15); eq(sc["0"].label, "1:50"); near(sc["*"].k, PT_M * 100, 1e-15, "the star is kept");
+      eq(ops[1].data.text, "1.764 m"); eq(ops[2].data.text, "1.56 m² · P 5.292 m");
+      eq(ops[1].page, 0); eq(ops[1].data.measure.auto_label, true, "still the app's own number");
+      eq(ops[1].data.kind, "Line"); eq(JSON.stringify(ops[1].data.points), JSON.stringify(A), "the rest of the markup is as it was");
+      const texts = () => B.st.items.map((it) => it.data.text).join("|");
+      eq(texts(), "1.764 m|4.0 m|1.56 m² · P 5.292 m|note|3.528 m", "hand-typed, plain markup and the other page are untouched");
+      eq(B.st.undo.length, 1, "one undo step in the engine"); eq(m.snapshot().scale.text, "1:50");
+      await m.undo();
+      eq(B.calls.undo, 1, "one undo");
+      eq(texts(), "3.528 m|4.0 m|6.22 m² · P 10.583 m|note|3.528 m", "all numbers back");
+      ok(!("0" in JSON.parse(B.st.gcc).scales), "the sheet's own scale is gone again");
+      await m.scalesLoaded();
+      eq(m.snapshot().scale.text, "1:100", "the chip reads the file again after Undo");
+    });
+
+    // TL.23: a file the desktop wrote before 0.8.5 has no /GCCLabel /auto. The desktop (relabel.ts:36-44, isAutoLabel) takes such a label for
+    // the app's own number when it is the number the shape gives at the OLD scale (to its last shown digit); the phone does the same.
+    // (The engine hands both "no key" and "a key that is not /auto" over as auto_label: false; the desktop reads them alike.)
+    await test("scale change (TL.23): a measurement WITHOUT the key whose label is the number at the old scale is renumbered (to its last digit, areas with perimeter too) and is then marked as the app's own", async () => {
+      const { B, m } = await measMachine({ backend: { scales: GCC100 } });
+      const A = [[0, 0], [100, 0]], C = [[0, 0], [100, 0], [100, 50], [0, 50]];
+      B.seed([
+        { page: 0, data: mseed("Line", "measure-length", A, "3.528 m", false, "Length") },
+        { page: 0, data: mseed("Polygon", "measure-area", C, "6.22 m² · P 10.583 m", false, "Area") },
+        { page: 0, data: mseed("Line", "measure-length", A, "3.529 m", false, "Length") }, // a last digit off (the corners are 32-bit numbers)
+      ]);
+      const n = await m.chooseScale(SC(50));
+      eq(n, 3, "all three renumbered");
+      const ops = firstStep(B).ops;
+      eq(ops.map((o) => o.op).join(), "set_scales,change,change,change", "ONE step");
+      eq(B.st.items.map((it) => it.data.text).join("|"), "1.764 m|1.56 m² · P 5.292 m|1.764 m");
+      eq(ops.slice(1).map((o) => o.data.measure.auto_label).join(), "true,true,true", "from now on the app's own number (as the desktop writes autoLabel: true)");
+    });
+
+    await test("scale change (TL.23): a measurement without the key whose label was typed by hand (not the old number, or no number) is kept; so is a count mark", async () => {
+      const { B, m } = await measMachine({ backend: { scales: GCC100 } });
+      const A = [[0, 0], [100, 0]], C = [[0, 0], [100, 0], [100, 50], [0, 50]];
+      const at20 = GLMGeom.measureValue("measure-length", A, SC(20), {});
+      B.seed([
+        { page: 0, data: mseed("Line", "measure-length", A, "4.0 m", false, "Length") },
+        { page: 0, data: mseed("Line", "measure-length", A, "about 3.5 m", false, "Length") },
+        { page: 0, data: mseed("Line", "measure-length", A, at20, false, "Length") }, // the number at some other scale, not the old one
+        { page: 0, data: mseed("Polygon", "measure-area", C, "6.22 m²", false, "Area") }, // the area part alone is the old number: that part decides (relabel.ts:24-27)
+        { page: 0, data: mseed("Line", "measure-count", [[10, 10]], "#1", false, "Count") },
+      ]);
+      const n = await m.chooseScale(SC(50));
+      eq(n, 1, "only the area whose area part was the old number");
+      eq(B.st.items.map((it) => it.data.text).join("|"), "4.0 m|about 3.5 m|" + at20 + "|1.56 m² · P 5.292 m|#1");
+    });
+
+    await test("scale change (TL.23): with the key (/GCCLabel /auto) a label is renumbered whatever it says, as before", async () => {
+      const { B, m } = await measMachine({ backend: { scales: GCC100 } });
+      const A = [[0, 0], [100, 0]];
+      B.seed([{ page: 0, data: mseed("Line", "measure-length", A, "9.999 m", true, "Length") }]);
+      eq(await m.chooseScale(SC(50)), 1);
+      eq(B.st.items[0].data.text, "1.764 m");
+    });
+
+    await test("scale change (TL.23): the OLD scale is each sheet's own - a label that was the number at the old scale of its sheet is renumbered, one that is the number at another sheet's scale is kept (All sheets)", async () => {
+      const geomP = Object.assign(geomAt(2, 100, 200), { pages: () => 3 });
+      const { B, m } = await measMachine({ geom: geomP, backend: { scales: { scales: { "0": SC(20), "*": SC(100) } } } });
+      const A = [[0, 0], [100, 0]];
+      const at20 = GLMGeom.measureValue("measure-length", A, SC(20), {});
+      B.seed([
+        { page: 0, data: mseed("Line", "measure-length", A, at20, false, "Length") }, // old scale of sheet 1 is 1:20
+        { page: 0, data: mseed("Line", "measure-length", A, "3.528 m", false, "Length") }, // the number at 1:100: not sheet 1's old number
+        { page: 1, data: mseed("Line", "measure-length", A, "3.528 m", false, "Length") }, // sheet 2 is at the star's 1:100
+      ]);
+      m.setScaleWhere("all");
+      eq(await m.chooseScale(SC(50)), 2);
+      eq(B.st.items.map((it) => it.page + ":" + it.data.text).join("|"), "0:1.764 m|0:3.528 m|1:1.764 m");
+    });
+
+    await test("scale change: \"All sheets\" writes \"*\" and drops the sheets' own scales; every sheet's auto labels are renumbered in the same step", async () => {
+      const geomP = Object.assign(geomAt(2, 100, 200), { pages: () => 3 });
+      const { B, m } = await measMachine({ geom: geomP, backend: { scales: { scales: { "0": SC(20), "2": SC(20), "*": SC(100) } } } });
+      const A = [[0, 0], [100, 0]];
+      B.seed([
+        { page: 0, data: mseed("Line", "measure-length", A, GLMGeom.measureValue("measure-length", A, SC(20), {}), true, "Length") },
+        { page: 1, data: mseed("Line", "measure-length", A, "3.528 m", true, "Length") },
+      ]);
+      eq(m.snapshot().scaleWhere, "page", "This sheet is the default");
+      m.setScaleWhere("all");
+      eq(m.snapshot().scaleWhere, "all");
+      const n = await m.chooseScale(SC(50));
+      eq(n, 2);
+      const ops = firstStep(B).ops;
+      eq(Object.keys(JSON.parse(ops[0].json)).join(), "*", "only the star is left");
+      eq(JSON.parse(ops[0].json)["*"].label, "1:50"); near(JSON.parse(ops[0].json)["*"].k, PT_M * 50, 1e-15);
+      eq(ops.length, 3, "set_scales and a Change per sheet's auto label");
+      eq(ops.slice(1).map((o) => o.page + ":" + o.data.text).join("|"), "0:1.764 m|1:1.764 m");
+      eq(B.calls.annots.slice().sort().join(), "0,1,2", "every sheet was looked at");
+      eq(B.calls.edit.length, 1);
+    });
+
+    await test("scale change: a refused step puts the old scale back on the chip and says so; nothing is left to undo", async () => {
+      const { B, m } = await measMachine({ backend: { scales: GCC100, editFail: true } });
+      const failed = [];
+      m.subscribe((ev, d) => { if (ev === "failed") failed.push(d.code); });
+      const pr = m.chooseScale(SC(50));
+      eq(m.snapshot().scale.text, "1:50", "shown at once");
+      const n = await pr;
+      eq(n, null, "reported as not done");
+      eq(m.snapshot().scale.text, "1:100", "the old scale is back"); eq(failed.length, 1, "a failure was said"); eq(m.snapshot().canUndo, false);
+    });
+
+    // ---- the viewer: the Measure sheets
+    const pick = (p, sel, txt) => Array.from(p.doc.querySelectorAll(sel)).find((b) => b.textContent.trim() === txt);
+    const toMeasure = (p) => { p.$("t_tool").click(); p.$("t_to_measure").click(); };
+
+    await test("viewer: the picker's Measure opens the five measure tools; Length arms it and shows the Set scale chip; the chip opens the list (metric first, imperial under More); a scale for This sheet or All sheets sends set_scales", () => withViewer({}, async (p) => {
+      p.enter();
+      p.$("t_tool").click();
+      eq(p.snap().sheet, "tool");
+      ok(!p.$("t_to_measure").closest("[hidden]"), "the Measure button is in the picker");
+      p.$("t_to_measure").click();
+      eq(p.snap().sheet, "measure");
+      const cells = Array.from(p.doc.querySelectorAll("#tsheet [data-tool]")).filter((b) => !b.closest("[hidden]"));
+      eq(cells.map((b) => b.dataset.tool).join(), "m-length,m-polylength,m-area,m-perimeter,m-calibrate");
+      cells[0].click();
+      eq(p.snap().tool, "m-length"); eq(p.snap().sheet, null, "closed");
+      ok(/length/i.test(p.$("t_tool").textContent), "the bar names the tool");
+      ok(!p.$("t_chip").hidden, "the chip shows"); eq(p.$("t_chip").textContent.trim(), "Set scale");
+      p.$("t_chip").click();
+      eq(p.snap().sheet, "scale");
+      const std = Array.from(p.doc.querySelectorAll("#tscales [data-scale]"));
+      eq(std.length, 21); eq(std[0].textContent.trim(), "1:1"); eq(std[std.length - 1].textContent.trim(), "1:5000");
+      ok(p.$("tscales_imp").hidden, "imperial is under More");
+      p.$("t_more").click();
+      ok(!p.$("tscales_imp").hidden); eq(p.doc.querySelectorAll("#tscales_imp [data-scale]").length, 15);
+      eq(p.doc.querySelector("#tscales_imp [data-scale]").textContent.trim(), "1/16\" = 1'-0\"");
+      eq(p.doc.querySelector("#tscale [data-where=page]").getAttribute("aria-pressed"), "true", "This sheet is on");
+      pick(p, "#tscales [data-scale]", "1:100").click();
+      await sleep(60);
+      eq(p.B.calls.edit.length, 1); eq(p.B.calls.edit[0].ops[0].op, "set_scales");
+      const sc = JSON.parse(p.B.calls.edit[0].ops[0].json);
+      eq(Object.keys(sc).join(), "0", "this sheet"); eq(sc["0"].label, "1:100"); near(sc["0"].k, PT_M * 100, 1e-15);
+      eq(p.snap().sheet, null, "the list closes itself"); eq(p.$("t_chip").textContent.trim(), "Scale 1:100");
+      p.$("t_chip").click();
+      p.doc.querySelector("#tscale [data-where=all]").click();
+      eq(p.doc.querySelector("#tscale [data-where=all]").getAttribute("aria-pressed"), "true");
+      p.$("t_more").click();
+      pick(p, "#tscales_imp [data-scale]", "1/8\" = 1'-0\"").click();
+      await sleep(60);
+      eq(p.B.calls.edit.length, 2);
+      const all = JSON.parse(p.B.calls.edit[1].ops[0].json);
+      eq(Object.keys(all).join(), "*", "All sheets writes the star"); eq(all["*"].imperial, true);
+    }));
+
+    await test("viewer: a length measured on screen sends the label at the zoom (12 pt / 0.6 = 20 pt), draws its number while waiting for the engine's layer, and draws the number so far while a point is being placed", () => withViewer({ backend: { scales: GCC100 } }, async (p) => {
+      const drawn = [];
+      const orig = p.ctx.fillText.bind(p.ctx);
+      p.ctx.fillText = (t, ...r) => { drawn.push(String(t)); return orig(t, ...r); };
+      p.enter();
+      p.tm().setTool("m-length");
+      await sleep(40);
+      p.tap(100, 300); p.tap(300, 300);
+      const d = p.lastData();
+      eq(d.kind, "Line"); eq(d.text, "11.759 m"); eq(d.arrow && d.arrow_start, true);
+      near(d.font_size, 20, 1e-9, "12 px at zoom 0.6"); near(d.measure.size, 20, 1e-9); eq(d.measure.subject, "Length");
+      p.idle();
+      ok(drawn.indexOf("11.759 m") >= 0, "the number is drawn: " + drawn.join("|"));
+      // while a point is being placed the number so far is drawn too
+      drawn.length = 0;
+      p.tm().setTool("m-polylength");
+      p.tap(100, 300);
+      p.down(250, 300); p.move(250, 300); p.idle();
+      ok(drawn.indexOf("8.819 m") >= 0, "live number while placing (150 px at 0.6 = 250 pt): " + drawn.join("|"));
+      p.up(250, 300);
+    }));
+
+    await test("viewer: Calibrate - two taps open the length sheet, \"2500\" is read as mm and sends k = 0.025, Back closes the sheet without sending", () => withViewer({}, async (p) => {
+      p.enter();
+      toMeasure(p);
+      Array.from(p.doc.querySelectorAll("#tsheet [data-tool]")).find((b) => b.dataset.tool === "m-calibrate").click();
+      eq(p.snap().tool, "m-calibrate");
+      p.tap(100, 300); p.tap(160, 300); // 60 px at 0.6 = 100 pt
+      ok(!p.$("tcalib").hidden, "the length sheet shows"); ok(!p.$("tsheet").hidden);
+      eq(p.B.calls.edit.length, 0);
+      ok(p.$("t_cal_ok").disabled, "nothing typed: off");
+      p.$("t_cal").value = "2500";
+      p.$("t_cal").dispatchEvent(new p.win.Event("input", { bubbles: true }));
+      ok(!p.$("t_cal_ok").disabled, "a length is typed: on");
+      ok(!p.$("t_cal_read").hidden && /mm/.test(p.$("t_cal_read").textContent), "says it is read as mm: " + p.$("t_cal_read").textContent);
+      p.$("t_cal_ok").click();
+      await sleep(60);
+      eq(p.B.calls.edit.length, 1);
+      const sc = JSON.parse(p.B.calls.edit[0].ops[0].json);
+      near(sc["0"].k, 0.025, 1e-9, "k = 0.025"); ok(p.$("tcalib").hidden, "the sheet closed");
+      // again, and Back
+      p.tap(100, 300); p.tap(160, 300);
+      ok(!p.$("tcalib").hidden);
+      p.back();
+      ok(p.$("tcalib").hidden, "Back closes the sheet"); eq(p.snap().on, true, "still in tool mode"); eq(p.B.calls.edit.length, 1, "nothing more sent");
+    }));
+
+    await test("layouts: the Measure, scale and calibrate sheets sit inside the screen at 360 x 800, 412 x 915 and 915 x 412, every control >= 48 px and 8 px from the next", async () => {
+      for (const [W, H] of [[360, 800], [412, 915], [915, 412]]) {
+        await withViewer({ width: W, height: H }, async (p) => {
+          const at = W + "x" + H + ": ";
+          const land = W > H;
+          p.enter();
+          await sleep(350);
+          const bar = p.$("tbar").getBoundingClientRect();
+          const check = (which) => {
+            const sh = p.$("tsheet").getBoundingClientRect();
+            ok(!p.$("tsheet").hidden && sh.width > 0, at + which + " sheet shows");
+            ok(sh.left >= 0 && sh.top >= 0 && sh.right <= W && sh.bottom <= H, at + which + " on screen " + JSON.stringify(sh));
+            if (land) ok(sh.width <= 320.5, at + which + " panel at most 320 wide"); else ok(sh.height <= H * 0.45 + 0.5, at + which + " at most 45 % high: " + sh.height);
+            ok(sh.right <= bar.left + 0.5 || sh.left >= bar.right - 0.5 || sh.bottom <= bar.top + 0.5 || sh.top >= bar.bottom - 0.5, at + which + " does not cover the bar");
+            const all = visibleControls(p).filter((c) => c.el.closest("#tsheet"));
+            ok(all.length >= 3, at + which + " controls: " + all.length);
+            for (const c of all) ok(c.r.width >= 48 && c.r.height >= 48, at + which + " " + c.id + " is " + c.r.width + "x" + c.r.height);
+            for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) ok(gapBetween(all[i].r, all[j].r) >= 8, at + which + " " + all[i].id + " / " + all[j].id + " too close");
+          };
+          p.$("t_tool").click(); check("picker with Measure");
+          p.$("t_to_measure").click(); check("measure");
+          p.$("t_to_scale").click(); check("scale");
+          p.$("t_more").click(); check("scale with More");
+          p.back();
+          p.tm().setTool("m-calibrate");
+          p.tap(W / 2 - 40, H / 2); p.tap(W / 2 + 40, H / 2);
+          check("calibrate");
+          const chip = p.$("t_chip");
+          p.back();
+          ok(!chip.hidden, at + "chip is shown for a measure tool");
+          const cr = chip.getBoundingClientRect();
+          ok(cr.width >= 48 && cr.height >= 48 && cr.left >= 0 && cr.top >= 0 && cr.right <= W && cr.bottom <= H, at + "chip is 48 px and on screen " + JSON.stringify(cr));
+          ok(gapBetween(cr, bar) >= 8, at + "chip and bar apart");
+        });
+      }
+    });
+
+    await test("layouts: 360 x 800, 412 x 915 and 915 x 412 (view mode counts, tool bar buttons >= 48 px and 8 px apart, sheets inside the screen)", async () => {
+      for (const [W, H] of [[360, 800], [412, 915], [915, 412]]) {
+        await withViewer({ width: W, height: H }, async (p) => {
+          const at = W + "x" + H + ": ";
+          const land = W > H;
+          // View mode: at most 8 controls.
+          const view = visibleControls(p);
+          ok(view.length <= 8, at + "view mode has " + view.length + " controls: " + view.map((c) => c.id).join(","));
+          for (const c of view) ok(c.r.width >= 48 && c.r.height >= 48, at + c.id + " is " + c.r.width + "x" + c.r.height);
+          for (let i = 0; i < view.length; i++) for (let j = i + 1; j < view.length; j++) ok(gapBetween(view[i].r, view[j].r) >= 8, at + view[i].id + " / " + view[j].id + " are too close: " + JSON.stringify([view[i].r, view[j].r]));
+          for (const c of view) ok(c.r.left >= 0 && c.r.top >= 0 && c.r.right <= W && c.r.bottom <= H, at + c.id + " is off screen");
+          const pencil = p.$("v_tool").getBoundingClientRect();
+          near(pencil.width, 56, 0.5, at + "pencil is 56 px wide"); near(pencil.height, 56, 0.5, at + "and high");
+          ok(pencil.right >= W - 24 && pencil.bottom >= H - 24, at + "pencil sits bottom right");
+          // Tool mode.
+          p.enter();
+          await sleep(350);
+          const tool = visibleControls(p);
+          ok(tool.length >= 4 && tool.length <= 5, at + "tool mode controls: " + tool.map((c) => c.id).join(","));
+          ok(tool.every((c) => /^t_/.test(c.id)), at + "only the bar shows: " + tool.map((c) => c.id).join(","));
+          for (const c of tool) {
+            ok(c.r.width >= 48 && c.r.height >= 48, at + c.id + " is " + c.r.width + "x" + c.r.height);
+            ok(c.r.left >= 0 && c.r.top >= 0 && c.r.right <= W && c.r.bottom <= H, at + c.id + " off screen " + JSON.stringify(c.r));
+          }
+          for (let i = 0; i < tool.length; i++) for (let j = i + 1; j < tool.length; j++) ok(gapBetween(tool[i].r, tool[j].r) >= 8, at + tool[i].id + " / " + tool[j].id + " too close");
+          const bar = p.$("tbar").getBoundingClientRect();
+          ok(bar.left >= 0 && bar.right <= W && bar.top >= 0 && bar.bottom <= H, at + "bar on screen");
+          if (land) { ok(bar.left > W / 2, at + "bar on the right edge"); ok(bar.height > bar.width, at + "standing"); }
+          else { near((bar.left + bar.right) / 2, W / 2, 1, at + "bar bottom centre"); ok(bar.top > H / 2, at + "at the bottom"); near(bar.height, 56, 0.5, at + "56 px high"); }
+          // Sheets.
+          for (const which of ["t_tool", "t_swatch"]) {
+            p.$(which).click();
+            await sleep(30);
+            const sh = p.$("tsheet").getBoundingClientRect();
+            ok(!p.$("tsheet").hidden && sh.width > 0, at + which + " sheet shows");
+            ok(sh.left >= 0 && sh.top >= 0 && sh.right <= W && sh.bottom <= H, at + which + " sheet on screen " + JSON.stringify(sh));
+            if (land) ok(sh.width <= 320.5, at + "right panel at most 320 wide: " + sh.width);
+            else ok(sh.height <= H * 0.45 + 0.5, at + which + " sheet is " + sh.height + " of " + H);
+            ok(gapBetween(sh, bar) >= 0 && (sh.right <= bar.left + 0.5 || sh.left >= bar.right - 0.5 || sh.bottom <= bar.top + 0.5 || sh.top >= bar.bottom - 0.5), at + "sheet does not cover the bar");
+            const all = visibleControls(p).filter((c) => c.el.closest("#tsheet"));
+            ok(all.length >= 4, at + which + " sheet has controls");
+            for (const c of all) ok(c.r.width >= 48 && c.r.height >= 48, at + which + " " + c.id + " is " + c.r.width + "x" + c.r.height);
+            for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) ok(gapBetween(all[i].r, all[j].r) >= 8, at + which + " " + all[i].id + " / " + all[j].id + " too close");
+            p.back();
+            ok(p.$("tsheet").hidden, at + "Back closes the sheet");
+          }
+          // Bare: nothing but the drawing in view mode.
+          p.$("t_done").click();
+          await sleep(350);
+          p.tap(W / 2, H / 2);
+          await sleep(500);
+          eq(visibleControls(p).length, 0, at + "0 controls when bare: " + visibleControls(p).map((c) => c.id).join(","));
+        });
+      }
+    });
+
+    // ================================================================ comments list (TL.11)
+    const seedComments = (B) => B.seed([
+      { page: 2, data: mk("Text", { rect: [100, 200, 120, 220], text: "Snag 12: crack" }) },
+      { page: 0, data: mk("FreeText", { rect: [50, 60, 250, 100], text: "Check this joint", font_size: 14 }) },
+      { page: 1, data: lineData([100, 300], [200, 380], { text: "12.5 m", measure: { kind: "measure-length", fmt: "{}", size: 10, auto_label: true, group: "", subject: "Length" } }) },
+      { page: 4, data: mk("Ink", { ink: [[[10, 10], [20, 30]]], rect: [10, 10, 20, 30] }) },
+    ]);
+    const WANT_ROWS = [
+      { kind: "Text", text: "Check this joint", page: 1 }, { kind: "Length", text: "12.5 m", page: 2 },
+      { kind: "Note", text: "Snag 12: crack", page: 3 }, { kind: "Pen", text: "", page: 5 },
+    ];
+    const listDone = async (m) => { for (let i = 0; i < 400 && m.comments() && m.comments().loading; i++) await sleep(5); };
+
+    await test("TL.14-F4: the comments list names the desktop's own kinds by what they are: a text box, a cloud and a typewriter line (a /GCCKind that is no measurement) are not \"Measure\"", async () => {
+      const B = GLFakes.makeBackend();
+      const box = (kind, gk, text) => ({ page: 0, data: mk(kind, { rect: [10, 10, 60, 40], text, measure: { kind: gk, fmt: "", size: 0, auto_label: false, group: "", subject: "" } }) });
+      B.seed([box("FreeText", "textbox", "A"), box("FreeText", "typewriter", "B"), box("Polygon", "cloud", ""), box("Line", "measure-length", "1.000 m"), box("Text", "measure-count", "3")]);
+      const m = GLTools.create({ geom: geom({ pages: () => 1 }), backend: () => B });
+      m.enter(); m.openComments(); await listDone(m);
+      eq(m.comments().rows.map((r) => r.kind + ":" + r.text).join("|"), "Text:A|Text:B|Cloud:|Length:1.000 m|Measure:3");
+    });
+    await test("comments list: the rows arrive page by page; each shows its kind, its text and its page (from 1) and nothing else", async () => {
+      const B = GLFakes.makeBackend({ indexDelay: 10 });
+      seedComments(B);
+      const m = GLTools.create({ geom: geom(), backend: () => B });
+      eq(m.openComments(), false, "outside tool mode nothing opens");
+      m.enter();
+      eq(m.openComments(), true, "opens in tool mode");
+      eq(m.snapshot().sheet, "comments");
+      eq(m.comments().loading, true, "loading at first");
+      let partial = false;
+      for (let i = 0; i < 400 && m.comments().loading; i++) { const n = m.comments().rows.length; if (n > 0 && n < 4) partial = true; await sleep(2); }
+      ok(partial, "some rows showed before the last page arrived");
+      const c = m.comments();
+      eq(c.loading, false, "done");
+      eq(JSON.stringify(c.rows), JSON.stringify(WANT_ROWS), "ordered by page, kind named like the tools");
+      for (const r of c.rows) eq(Object.keys(r).join(), "kind,text,page", "a row holds kind, text and page only");
+      eq(B.calls.index.length, 1, "one index run");
+    });
+
+    await test("comments list: a tap on a row closes the sheet and goes to the page, centring the markup", async () => {
+      const B = GLFakes.makeBackend();
+      seedComments(B);
+      const goes = [];
+      const m = GLTools.create({ geom: geom({ goTo: (page, rect) => goes.push([page, rect.slice()]) }), backend: () => B });
+      m.enter();
+      m.openComments();
+      await listDone(m);
+      eq(m.openComment(9), false, "no such row");
+      eq(goes.length, 0);
+      eq(m.openComment(2), true);
+      eq(JSON.stringify(goes), JSON.stringify([[2, [100, 200, 120, 220]]]), "page 2 (0-based) and the markup's rect");
+      eq(m.snapshot().sheet, null, "the sheet is closed");
+      eq(m.comments(), null, "the list is gone with it");
+      eq(m.snapshot().on, true, "tool mode goes on");
+    });
+
+    await test("comments list: closing the sheet stops the index; asking again lists again; a cancel by the engine starts the run again without doubling rows", async () => {
+      const B = GLFakes.makeBackend({ indexDelay: 20 });
+      seedComments(B);
+      const m = GLTools.create({ geom: geom(), backend: () => B });
+      m.enter();
+      m.openComments();
+      m.closeSheet();
+      eq(B.calls.index[0].stopped, true, "closing stops the run");
+      eq(m.comments(), null);
+      m.openComments();
+      eq(B.calls.index.length, 2, "a new run");
+      await sleep(30);
+      B.cancelIndex(); // the engine stopped it (a page change or an open cancels everything)
+      eq(B.calls.index.length, 3, "started again");
+      await listDone(m);
+      eq(JSON.stringify(m.comments().rows), JSON.stringify(WANT_ROWS), "every row once");
+      m.openComments(); // already open: the same sheet toggles closed
+      eq(m.snapshot().sheet, null);
+    });
+
+    await test("comments list: nothing found says so by an empty list that is done; a failed index ends loading", async () => {
+      const B = GLFakes.makeBackend();
+      const m = GLTools.create({ geom: geom(), backend: () => B });
+      m.enter();
+      m.openComments();
+      await listDone(m);
+      eq(m.comments().rows.length, 0);
+      eq(m.comments().failed, false);
+      const B2 = GLFakes.makeBackend({ indexFail: true });
+      const m2 = GLTools.create({ geom: geom(), backend: () => B2 });
+      m2.enter();
+      m2.openComments();
+      await listDone(m2);
+      eq(m2.comments().loading, false);
+      eq(m2.comments().failed, true);
+    });
+
+    const waitFor = async (p, f, what) => { for (let i = 0; i < 200; i++) { p.idle(); if (f()) return; await sleep(10); } throw new Error("never: " + what); };
+
+    await test("viewer: Comments opens from the tool sheet and every row holds the kind, the text and the page and nothing else", () => withViewer({ pages: 5 }, async (p) => {
+      seedComments(p.B);
+      p.enter();
+      await sleep(350);
+      p.$("t_tool").click();
+      await sleep(30);
+      ok(!p.$("t_to_comments").hidden && p.$("tcomments").hidden, "the button is in the tool sheet, the list is not open");
+      p.$("t_to_comments").click();
+      await waitFor(p, () => p.doc.querySelectorAll("#tlist button").length === 4, "four rows");
+      ok(!p.$("tsheet").hidden && !p.$("tcomments").hidden && p.$("tpick").hidden, "only the list shows");
+      const rows = Array.from(p.doc.querySelectorAll("#tlist button"));
+      eq(rows.map((r) => Array.from(r.children).map((c) => c.textContent).join("|")).join("/"),
+        "Text|Check this joint|Page 1/Length|12.5 m|Page 2/Note|Snag 12: crack|Page 3/Pen||Page 5", "kind | text | page");
+      for (const r of rows) { eq(r.children.length, 3, "three cells"); ok(r.getBoundingClientRect().height >= 48, "a row is at least 48 px high"); eq(r.textContent, Array.from(r.children).map((c) => c.textContent).join(""), "no other text"); }
+      for (let i = 1; i < rows.length; i++) ok(gapBetween(rows[i - 1].getBoundingClientRect(), rows[i].getBoundingClientRect()) >= 8, "rows 8 px apart");
+      p.back();
+      ok(p.$("tsheet").hidden, "Back closes the list");
+      eq(p.$("tlist").children.length, 0, "and clears it");
+    }));
+
+    await test("viewer: a tap on a row goes to the page and centres the markup (another page; the same page; one near the edge stays in view)", () => withViewer({ pages: 5 }, async (p) => {
+      p.B.seed([
+        { page: 3, data: mk("Square", { rect: [250, 350, 350, 450], text: "Wall too thick" }) },
+        { page: 3, data: mk("Text", { rect: [550, 700, 570, 720], text: "Near the corner" }) },
+        { page: 0, data: mk("Square", { rect: [200, 380, 260, 440], text: "Here" }) },
+      ]);
+      const open = async (i) => {
+        p.$("t_tool").click();
+        await sleep(30);
+        p.$("t_to_comments").click();
+        await waitFor(p, () => p.doc.querySelectorAll("#tlist button").length === 3, "three rows");
+        const rows = Array.from(p.doc.querySelectorAll("#tlist button"));
+        ok(/Here/.test(rows[0].textContent) && /Wall too thick/.test(rows[1].textContent), "page order");
+        rows[i].click();
+      };
+      p.enter();
+      await sleep(350);
+      // another page
+      await open(1);
+      ok(p.$("tsheet").hidden, "the list closes");
+      await waitFor(p, () => p.page() === 3 && p.win.GLViewer.view().fit > 0 && p.win.GLViewer.view().scale > p.win.GLViewer.view().fit * 1.5, "page 3, zoomed");
+      p.idle();
+      let v = p.win.GLViewer.view();
+      near(v.cx, 300, 1, "centred on x"); near(v.cy, 400, 1, "centred on y"); near(v.scale, v.fit * 2, 0.01, "twice the fit");
+      eq(p.snap().on, true, "tool mode stays on");
+      // near a corner: cannot be centred, must be in view
+      await open(2);
+      p.idle();
+      v = p.win.GLViewer.view();
+      eq(v.page, 3);
+      const x0 = v.cx - v.vw / v.scale / 2, x1 = v.cx + v.vw / v.scale / 2, y0 = v.cy - v.vh / v.scale / 2, y1 = v.cy + v.vh / v.scale / 2;
+      ok(x0 <= 550 && x1 >= 570 && y0 <= 700 && y1 >= 720, "the pin is on screen: view " + [x0, y0, x1, y1].join(","));
+      // the same page: the view moves, the page is not asked for again
+      const shown = p.V.shown.length;
+      await open(1);
+      p.idle();
+      eq(p.V.shown.length, shown, "the same page is not requested again");
+      v = p.win.GLViewer.view();
+      near(v.cx, 300, 1, "centred on x again"); near(v.cy, 400, 1, "centred on y again");
+      // a page seen before comes from the page cache and is centred at once
+      await open(0);
+      await waitFor(p, () => p.page() === 0, "page 0");
+      p.idle();
+      v = p.win.GLViewer.view();
+      near(v.cx, 230, 1, "centred on x"); near(v.cy, 410, 1, "centred on y");    }));
+  }
+
+  run().then(() => {
+    document.getElementById("result").textContent = failures === 0 ? "ALL PASS" : "FAIL " + failures;
+    document.title = "tools tests: " + total + " cases";
+    const n = document.createElement("li");
+    n.textContent = total + " cases";
+    log.appendChild(n);
+  }, (e) => {
+    failures++;
+    const li = document.createElement("li");
+    li.className = "fail";
+    li.textContent = "HARNESS ERROR " + (e && e.stack ? e.stack : e);
+    log.appendChild(li);
+    document.getElementById("result").textContent = "FAIL " + failures;
+  });
+})();
+</script>
+</body>
+</html>

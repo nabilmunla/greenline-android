@@ -4,15 +4,21 @@
 //! !Send and MuPDF's context is thread-local). `host.rs` starts it with a dispatcher thread that
 //! routes its events; `protocol.rs` serves tiles and fit images to the viewer over the async `gl`
 //! scheme; `open.rs` holds the SAF open and the viewer's commands (task 2b.6); `measure.rs` the
-//! measurement screen's commands and its numbers-only results file (task 2b.7).
+//! measurement screen's commands and its numbers-only results file (task 2b.7); `markup.rs` the markup
+//! commands (list, edit, undo, redo, save a copy, journal; TL.6) with `wire.rs`, their plain-data JSON.
 //! Confidentiality: nothing here logs paths, file names or page text.
 
 mod host;
 mod jni;
+mod markup;
 mod measure;
 mod open;
 mod update;
 mod protocol;
+mod savecopy;
+mod saveinto;
+mod saveinto_core;
+mod wire;
 
 use std::ffi::CString;
 
@@ -82,6 +88,7 @@ pub fn run() {
             open::open_picked,
             open::open_incoming,
             open::open_recent,
+            open::reopen,
             open::list_recents,
             open::remove_recent,
             open::set_last_page,
@@ -92,6 +99,24 @@ pub fn run() {
             open::show_page,
             open::cancel,
             open::drop_sharp,
+            markup::annots,
+            markup::edit,
+            markup::undo,
+            markup::redo,
+            markup::doc_data,
+            markup::page_info,
+            markup::save_end,
+            markup::save_copy,
+            markup::save_done,
+            markup::journal_drop,
+            markup::restored,
+            markup::annot_index,
+            savecopy::save_begin,
+            savecopy::publish_copy,
+            savecopy::save_recover,
+            savecopy::share_copy,
+            saveinto::save_into,
+            saveinto::save_into_recover,
             update::update_check,
             update::update_download,
             update::update_progress,

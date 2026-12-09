@@ -44,6 +44,12 @@ pub const DEFAULT_SOFT_LIMIT_MB: f64 = 1100.0;
 
 pub use crate::api::MemReason;
 
+/// Memory a save needs on top of the current RSS, in MB (TL0-2): 64 MB + 0.5 KB per object of the
+/// document (MuPDF's writer keeps tables per object: 0.4 KB measured on a 1.41 M-object file).
+pub fn save_need_mb(objects: u64) -> f64 {
+    64.0 + objects as f64 * 0.5 / 1024.0
+}
+
 /// The guard's limits, fixed when an engine starts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GuardConfig {
@@ -284,7 +290,8 @@ pub fn direct_fit_bounds(doc: &Doc, page: i32, width: u32, cookie: &Cookie) -> c
     let t = Instant::now();
     let mut pm = Pixmap::new_with_rect(&doc.rgb, r, false)?;
     pm.clear_with(255)?;
-    crate::draw::draw(crate::draw::Source::Page(&p), &pm, &Matrix::new_scale(s, s), Some(cookie))?;
+    let live = doc.live(page);
+    crate::draw::draw(crate::draw::Source::Page(&p, &live), &pm, &Matrix::new_scale(s, s), Some(cookie))?;
     Ok((crate::finish(&pm, load_ms, ms_since(t))?, b))
 }
 
@@ -301,7 +308,8 @@ pub fn direct_region(doc: &Doc, page: i32, zoom: f32, x0: i32, y0: i32, w: u32, 
     let (p, _b, load_ms) = doc.load(page)?;
     let t = Instant::now();
     let tile = crate::new_region(&doc.rgb, x0, y0, w, h)?;
-    crate::draw::draw(crate::draw::Source::Page(&p), &tile, &Matrix::new_scale(zoom, zoom), Some(cookie))?;
+    let live = doc.live(page);
+    crate::draw::draw(crate::draw::Source::Page(&p, &live), &tile, &Matrix::new_scale(zoom, zoom), Some(cookie))?;
     crate::finish(&tile, load_ms, ms_since(t))
 }
 

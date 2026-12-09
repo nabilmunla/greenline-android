@@ -77,6 +77,48 @@ class UpdateCoreTest {
         assertEquals(base + "v0.1.9/greenline-0.1.9.apk", o.url)
     }
 
+    /** A stream that hands out [chunk] bytes per read, [msPerRead] of fake time apart, [reads] times. */
+    private class Slow(val clock: LongArray, val chunk: Int, val msPerRead: Long, var reads: Int) : java.io.InputStream() {
+        override fun read(): Int = throw UnsupportedOperationException()
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (reads == 0) return -1
+            reads--
+            clock[0] += msPerRead
+            val k = minOf(chunk, len)
+            for (i in 0 until k) b[off + i] = 1
+            return k
+        }
+    }
+
+    @Test fun downloadThatTricklesPastTheDeadlineEndsWithTheNetworkError() {
+        val clock = longArrayOf(1_000_000L)
+        // 1 KB every 10 s, 100 reads: 1000 s, well over the 600 s deadline; never stalls one read for 30 s.
+        val out = java.io.ByteArrayOutputStream()
+        rejected("E_UPDATE_NETWORK") {
+            UpdateCore.pump(Slow(clock, 1024, 10_000, 100), out, UpdateCore.MAX_BYTES, UpdateCore.DOWNLOAD_DEADLINE_MS, { clock[0] })
+        }
+        // It stopped at the deadline, not after reading everything.
+        assertTrue(out.size() < 100 * 1024)
+    }
+
+    @Test fun slowButSteadyDownloadInsideTheDeadlineFinishes() {
+        val clock = longArrayOf(1_000_000L)
+        // 16 KB every 5 s, 100 reads: 500 s, inside the 600 s deadline.
+        val out = java.io.ByteArrayOutputStream()
+        var seen = 0L
+        val n = UpdateCore.pump(Slow(clock, 16 * 1024, 5_000, 100), out, UpdateCore.MAX_BYTES, UpdateCore.DOWNLOAD_DEADLINE_MS, { clock[0] }, { seen = it })
+        assertEquals(100L * 16 * 1024, n)
+        assertEquals(n, seen)
+        assertEquals(n, out.size().toLong())
+    }
+
+    @Test fun pumpStillEnforcesTheSizeCap() {
+        val clock = longArrayOf(0L)
+        rejected("E_UPDATE_SIZE") {
+            UpdateCore.pump(Slow(clock, 1024, 1, 100), java.io.ByteArrayOutputStream(), 10_000L, UpdateCore.DOWNLOAD_DEADLINE_MS, { clock[0] })
+        }
+    }
+
     @Test fun signersMustMatchExactly() {
         val a = setOf("aa11"); val b = setOf("bb22")
         assertTrue(UpdateCore.sameSigners(a, setOf("aa11")))

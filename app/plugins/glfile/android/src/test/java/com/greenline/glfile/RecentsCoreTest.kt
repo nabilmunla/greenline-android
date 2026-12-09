@@ -26,6 +26,29 @@ class RecentsCoreTest {
         assertTrue(dropped.isEmpty())
     }
 
+    // TL.21 (R6): the entry a "save into" marker names keeps its place (and its grant) when the list is full.
+    @Test
+    fun theEntryAWaitingPutBackNamesIsNotDroppedWhenTheListIsFull() {
+        val c = core(3)
+        val (a, _) = c.add("content://p/a", "A.pdf", 1)
+        c.add("content://p/b", "B.pdf", 2)
+        c.add("content://p/c", "C.pdf", 3)
+        c.held = a.id
+        val (_, dropped) = c.add("content://p/d", "D.pdf", 4)
+        assertEquals("the oldest entry not held goes", listOf("content://p/b"), dropped.map { it.uri })
+        assertTrue(c.find(a.id) != null)
+        assertEquals(3, c.items.size)
+        // released: the oldest goes again
+        c.held = null
+        val (_, d2) = c.add("content://p/e", "E.pdf", 5)
+        assertEquals(listOf("content://p/a"), d2.map { it.uri })
+        // the user removes the held entry: it goes, and nothing is held any more
+        val (f, _) = c.add("content://p/f", "F.pdf", 6)
+        c.held = f.id
+        c.remove(f.id)
+        assertNull(c.held)
+    }
+
     @Test
     fun twentyFirstDropsTheOldest() {
         val c = core()

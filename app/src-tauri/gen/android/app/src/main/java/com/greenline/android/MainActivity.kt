@@ -22,7 +22,9 @@ class MainActivity : TauriActivity() {
     window.decorView.setBackgroundColor(BAR_GREEN)
     val content = findViewById<View>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(content) { v, insets ->
-      val b = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+      // (TL.14-F3) the keyboard too: edge to edge the window is not resized for it, so it covered the buttons of
+      // the length sheet and the text sheet. getInsets gives the larger of the bars and the keyboard per side.
+      val b = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
       v.setPadding(b.left, b.top, b.right, b.bottom)
       WindowInsetsCompat.CONSUMED
     }

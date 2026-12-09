@@ -24,12 +24,24 @@ class RecentsStore(private val context: Context) {
     }
 
     @Synchronized
-    fun add(uri: Uri, name: String): String {
-        val (r, dropped) = core.add(uri.toString(), name, System.currentTimeMillis())
+    fun add(uri: Uri, name: String, own: Boolean = false, canWrite: Boolean = false): String {
+        val (r, dropped) = core.add(uri.toString(), name, System.currentTimeMillis(), own, canWrite)
         dropped.forEach { forget(it) }
         save()
         return r.id
     }
+
+    /** TL.7: whether `id` can be opened (the app's own copy without a grant; others with the kept one). */
+    @Synchronized
+    fun canOpen(id: String, heldGrant: Boolean): Boolean = core.find(id)?.let { RecentsCore.canOpen(it, heldGrant) } ?: false
+
+    /** TL.17: the entry was opened with a write grant the app kept (false for entries from before 0.2.0). */
+    @Synchronized
+    fun canWrite(id: String): Boolean = core.find(id)?.canWrite ?: false
+
+    /** TL.7: the entry of `uri`, if listed (the copy being replaced keeps its place). */
+    @Synchronized
+    fun idOf(uri: Uri): String? = core.items.firstOrNull { it.uri == uri.toString() }?.id
 
     @Synchronized
     fun has(uri: Uri): Boolean = core.items.any { it.uri == uri.toString() }
@@ -96,7 +108,15 @@ class RecentsStore(private val context: Context) {
         File(thumbs, r.id + ".txt").delete()
     }
 
+    /** TL.21 (R6): the entry a waiting "save into" put-back names ("" or null: none); kept in a full list. */
+    @Synchronized
+    fun setHeld(id: String?) {
+        core.held = id?.ifEmpty { null }
+        save()
+    }
+
     private fun load() {
+        core.held = prefs.getString("held", null)
         val raw = prefs.getString("list", null) ?: return
         try {
             val a = JSONArray(raw)
@@ -106,6 +126,8 @@ class RecentsStore(private val context: Context) {
                     Recent(
                         o.getString("id"), o.getString("uri"), o.optString("name", "PDF"),
                         o.optInt("pages", -1), o.optInt("last_page", -1), o.optLong("opened", 0),
+                        o.optBoolean("own", false),
+                        o.optBoolean("can_write", false),
                     ),
                 )
             }
@@ -124,9 +146,11 @@ class RecentsStore(private val context: Context) {
             o.put("pages", r.pages)
             o.put("last_page", r.lastPage)
             o.put("opened", r.opened)
+            if (r.own) o.put("own", true)
+            if (r.canWrite) o.put("can_write", true)
             a.put(o)
         }
-        prefs.edit().putString("list", a.toString()).apply()
+        prefs.edit().putString("list", a.toString()).putString("held", core.held).apply()
     }
 
     companion object {

@@ -12,7 +12,10 @@
   const LAST_CHECK_KEY = "gl.update.lastCheck";
   const CHECK_EVERY_MS = 20 * 3600 * 1000;
   const POLL_MS = 500;
+  const RECOVER_WAIT_MS = 8000;
   const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const UNSAVED_TEXT = "Unsaved markups";
+  const LAST_SAVE_TEXT = "The last save did not finish. Your markups are still here.";
   const PLACEHOLDER_SVG =
     '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
     '<path fill="currentColor" fill-rule="evenodd" d="M6 2h8l5 5v15H6V2zm7 1.5V8h4.5L13 3.5z"/>' +
@@ -63,9 +66,9 @@
 
   const pad2 = (n) => (n < 10 ? "0" : "") + n;
 
-  // "Today 14:05", "Yesterday", "12 Nov" (with the year when it is not this year).
+  // "Today 14:05", "Yesterday", "12 Nov" (with the year when it is not this year). "" when the time is missing or 0 or less.
   function formatDate(ms, now) {
-    if (typeof ms !== "number" || !isFinite(ms)) return "";
+    if (typeof ms !== "number" || !isFinite(ms) || ms <= 0) return "";
     const d = new Date(ms);
     const n = new Date(now === undefined ? Date.now() : now);
     const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
@@ -106,13 +109,14 @@
   }
 
   // The tappable body of a card or row: thumbnail, name (one line), then a small line under it.
-  function makePick(thumb, name, meta) {
+  function makePick(thumb, name, meta, unsaved) {
     const b = makeEl("button", "pick");
     b.type = "button";
     b.appendChild(makeThumb(thumb));
     const txt = makeEl("span", "txt");
     txt.appendChild(makeEl("span", "nm", name));
     if (meta) txt.appendChild(makeEl("span", "meta", meta));
+    if (unsaved) txt.appendChild(makeEl("span", "meta unsaved", UNSAVED_TEXT)); // (TL.12) markups waiting in the journal
     b.appendChild(txt);
     return b;
   }
@@ -265,8 +269,14 @@
       showMsg("Couldn't remove this file from the list.", null);
       return;
     }
+    try { if (window.GLUnsaved) window.GLUnsaved.set(rec.id, false); } catch (_) { /* no mark to clear */ }
     recents = recents.filter((x) => x.id !== rec.id);
     render();
+  }
+
+  // The viewer marks a recent id while its file has markups that are not saved (prefs.js, GLUnsaved).
+  function hasUnsaved(rec) {
+    try { return !!(rec && window.GLUnsaved && window.GLUnsaved.has(rec.id)); } catch (_) { return false; }
   }
 
   function rowMeta(rec) {
@@ -282,13 +292,13 @@
     let showCont = false;
     if (open && cur) {
       const rec = recents.find((r) => r.id === cur.recentId) || null;
-      const b = makePick(rec && rec.thumb, rec ? rec.name : "PDF document", pageText(cur.page, cur.pages));
+      const b = makePick(rec && rec.thumb, rec ? rec.name : "PDF document", pageText(cur.page, cur.pages), hasUnsaved(rec));
       b.onclick = resume;
       cont.appendChild(b);
       showCont = true;
     } else if (recents.length) {
       const rec = recents[0];
-      const b = makePick(rec.thumb, rec.name, pageText(rec.last_page, rec.pages));
+      const b = makePick(rec.thumb, rec.name, pageText(rec.last_page, rec.pages), hasUnsaved(rec));
       b.onclick = () => openRecent(rec);
       cont.appendChild(b);
       showCont = true;
@@ -300,7 +310,7 @@
     for (const rec of recents) {
       const li = makeEl("li", "row");
       li.dataset.id = rec.id;
-      const b = makePick(rec.thumb, rec.name, rowMeta(rec));
+      const b = makePick(rec.thumb, rec.name, rowMeta(rec), hasUnsaved(rec));
       b.onclick = () => openRecent(rec);
       const m = makeEl("button", "iconbtn", "⋮");
       m.type = "button";
@@ -463,6 +473,17 @@
     for (const v of ["on", "off"]) {
       $("upd_" + v).setAttribute("aria-checked", v === u ? "true" : "false");
     }
+    const s = p ? p.get("saveChoice") : "ask"; // TL.18: When saving
+    for (const v of ["ask", "copy", "into"]) {
+      $("sv_" + v).setAttribute("aria-checked", v === s ? "true" : "false");
+    }
+  }
+
+  // "Ask each time" brings the viewer's save sheet back; the other two are the choice the sheet's tick box remembers.
+  function setSaveChoice(v) {
+    const p = prefs();
+    if (p) p.set("saveChoice", v);
+    syncSettings();
   }
 
   function setUpdateCheck(v) {
@@ -720,6 +741,7 @@
     $("dir_sideways").addEventListener("click", () => setPageDirection("sideways"));
     $("upd_on").addEventListener("click", () => setUpdateCheck("on"));
     $("upd_off").addEventListener("click", () => setUpdateCheck("off"));
+    for (const v of ["ask", "copy", "into"]) $("sv_" + v).addEventListener("click", () => setSaveChoice(v));
     $("upd_check").addEventListener("click", checkNow);
     $("upd_later").addEventListener("click", dismissUpdateCard);
     // Settings "Update": back to the start screen, where the card shows the download and Install.
@@ -761,11 +783,38 @@
     window.addEventListener("focus", () => checkIncoming());
     setInterval(() => { if (document.visibilityState === "visible") checkIncoming(); }, 2000);
 
-    return Promise.all([refresh(), checkIncoming(), maybeAutoCheck()]);
+    // A save the app was killed in is finished or undone before anything is opened (TL.12, TL.18): first a save into the
+    // original (save_into_recover), then the copy save (save_recover); their sentences show once.
+    return recoverSave().then(() => Promise.all([refresh(), checkIncoming(), maybeAutoCheck()]));
+  }
+
+  // save_into_recover's answers (PLAN-TOOLS 3.6). PUT_BACK is the plan's sentence; LEFT_ALONE and RETRY are not in its words.
+  const INTO_RECOVER_TEXT = {
+    PUT_BACK: "The last save did not finish. The original is unchanged. Your markups are still here.",
+    LEFT_ALONE: "A save into a file could not be checked. The file was left as it is.",
+    RETRY: "The last save did not finish. The app will try again at the next start.",
+  };
+  const DID_NOT_FINISH = "The last save did not finish. ";
+
+  // Waits at most RECOVER_WAIT_MS for both answers, so a stuck call cannot leave the start screen empty (the sentence still
+  // shows if it comes later).
+  function recoverSave() {
+    const call = invoke("save_into_recover").then((code) => (typeof code === "string" && INTO_RECOVER_TEXT[code]) || "", () => "")
+      .then((first) => invoke("save_recover").then((code) => {
+        let second = code === "LAST_SAVE_DID_NOT_FINISH" ? LAST_SAVE_TEXT : "";
+        // PUT_BACK already says the markups are still here; "The last save did not finish." is said once.
+        if (first === INTO_RECOVER_TEXT.PUT_BACK) second = "";
+        else if (second && first.indexOf(DID_NOT_FINISH) === 0) second = second.slice(DID_NOT_FINISH.length);
+        return [first, second].filter(Boolean).join(" ");
+      }, () => first)) // nothing to recover, or no app: start-up goes on
+      .then((text) => { if (text) showMsg(text, null); });
+    return Promise.race([call, new Promise((res) => setTimeout(res, RECOVER_WAIT_MS))]);
   }
 
   window.GLStart = {
     refresh, render, checkIncoming, formatDate, openAbout, closeAbout, openSettings, closeSettings, openMenu, closeMenu, hideMsg,
+    // TL.24: the viewer, closed after a failed reopen, says its fixed sentence here
+    showMsg: (text) => showMsg(text, null),
     ready: init(),
   };
 })();

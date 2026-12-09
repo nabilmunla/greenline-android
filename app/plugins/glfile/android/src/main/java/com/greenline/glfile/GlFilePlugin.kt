@@ -12,11 +12,18 @@
 package com.greenline.glfile
 
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Environment
+import android.os.StatFs
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
 import app.tauri.annotation.ActivityCallback
@@ -106,6 +113,9 @@ class GlFilePlugin(private val activity: Activity) : Plugin(activity) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "application/pdf"
+            // TL.17: ask for a write grant the app can keep (for "Save into the original"); the file is
+            // still only ever opened "r" to read, and "rw" only for a save into it after the 3.6 checks.
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
         startActivityForResult(invoke, intent, "onPdfPicked")
     }
@@ -186,7 +196,8 @@ class GlFilePlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         val held = activity.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
-        if (!held) {
+        // TL.7: the app's own marked copy (a MediaStore item it created) needs no kept grant.
+        if (!recents.canOpen(args.id, held)) {
             invoke.reject("permission gone", "NO_PERMISSION")
             return
         }
@@ -297,6 +308,278 @@ class GlFilePlugin(private val activity: Activity) : Plugin(activity) {
 
     // ---------------------------------------------------------------------------------------------
 
+    // ---------------------------------------------------------------------------------------------
+    // TL.7 (PLAN-TOOLS 3.3, 3.4): "Save a copy". The engine has written and checked the private temp
+    // file; here it becomes a new item in Downloads/Greenline through MediaStore: inserted hidden
+    // (pending), filled in 1 MB pieces with a running SHA-256, synced, read back and compared, then
+    // published. A marker in app-private storage (SaveCore.Marker) says how far it got, so a kill at any
+    // point is finished or undone at the next start (saveRecover). The source document is never opened
+    // for writing here; only the new item is. Names and URIs never leave this class (codes only).
+
+    private data class OpenDoc(val name: String, var copy: Uri?, val size: Long, val uri: Uri, val recentId: String?, val incoming: Boolean)
+
+    // ---------------------------------------------------------------------------------------------
+    // TL.17 (PLAN-TOOLS 3.6): "Save into the original". This plugin only decides whether the app may
+    // try (the first rows of 3.6, SaveInto.refuse) and hands Rust a detached fd opened in mode "rw" -
+    // the only write mode ever used on a user's file. The checks on that fd, the tail write and the
+    // put-back are in the engine crate (saveback.rs), driven by the app (saveinto.rs).
+
+    private fun writeGrantHeld(uri: Uri): Boolean =
+        activity.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
+
+    /** The open document as an "rw" fd, or a reason code of 3.6 (FROM_OTHER_APP, READ_GRANT_ONLY,
+     *  GRANT_GONE, STORAGE). `{ "fd": n, "recent_id": id }`. */
+    @Command
+    fun openForWrite(invoke: Invoke) {
+        val doc = current
+        if (doc == null) {
+            invoke.reject("no document", "NO_DOCUMENT")
+            return
+        }
+        val canWrite = doc.recentId?.let { recents.canWrite(it) } ?: false
+        val reason = SaveInto.refuse(SaveInto.Source(doc.incoming || doc.recentId == null, canWrite, writeGrantHeld(doc.uri)))
+        if (reason != null) {
+            invoke.reject("cannot save into", reason)
+            return
+        }
+        openRw(invoke, doc.uri, doc.recentId!!)
+    }
+
+    /** Start-up recovery: the file a "save into" marker names, as an "rw" fd (no other check: the engine
+     *  checks the file against the marker before it puts anything back). */
+    @Command
+    fun openRecentForWrite(invoke: Invoke) {
+        val args = parse(invoke, IdArgs::class.java) ?: return
+        val uri = recents.uri(args.id)
+        // NO_ENTRY (the user removed it) or GRANT_GONE: it can never be put back (TL.21: retired after one report)
+        val reason = SaveInto.recoverRefuse(uri != null, uri != null && writeGrantHeld(uri))
+        if (reason != null || uri == null) {
+            invoke.reject("cannot reach", reason ?: "NO_ENTRY")
+            return
+        }
+        openRw(invoke, uri, args.id)
+    }
+
+    /** TL.21 (R6): the Recents entry a waiting put-back names is kept in a full list ("" releases it). */
+    @Command
+    fun holdRecent(invoke: Invoke) {
+        val args = parse(invoke, IdArgs::class.java) ?: return
+        recents.setHeld(args.id)
+        invoke.resolve(JSObject())
+    }
+
+    /** TL.21 (R2): the clean end of a save into the original (after SAVED and save_done{ok}): the
+     *  marker save_begin wrote and the private temp file go; the next start has nothing to say. */
+    @Command
+    fun saveEnd(invoke: Invoke) {
+        val args = parse(invoke, TempArgs::class.java) ?: return
+        try {
+            SaveCore.endInto(markers, File(args.temp))
+        } catch (e: Exception) {
+            // left for the next start's recovery
+        }
+        invoke.resolve(JSObject())
+    }
+
+    private fun openRw(invoke: Invoke, uri: Uri, recentId: String) {
+        Thread({
+            val fd = try {
+                activity.contentResolver.openFileDescriptor(uri, SaveInto.WRITE_MODE)?.detachFd()
+            } catch (e: Exception) {
+                null // e.message can contain the URI: dropped
+            }
+            if (fd == null || fd < 0) {
+                invoke.reject("storage refuses", "STORAGE")
+            } else {
+                val ret = JSObject()
+                ret.put("fd", fd)
+                ret.put("recent_id", recentId)
+                invoke.resolve(ret)
+            }
+        }, "gl-save-into").start()
+    }
+
+    @Volatile
+    private var current: OpenDoc? = null
+    private val saveDir by lazy { File(activity.filesDir, "gl_save").apply { mkdirs() } }
+    private val markers by lazy { SaveCore.MarkerFiles(saveDir) }
+    private val markerFile get() = markers.file
+
+    private class SaveFailed(val code: String) : Exception()
+
+    private fun writeMarker(m: SaveCore.Marker) {
+        try {
+            markers.write(m)
+        } catch (e: Exception) {
+            throw SaveFailed("E_SAVE_MARKER")
+        }
+    }
+
+    /** The marker (null if none); `damaged` is set when one exists but cannot be read. */
+    private fun readMarker(): Pair<SaveCore.Marker?, Boolean> = markers.read()
+
+    /** Step 1: enough free space (twice the file plus 32 MB), then the marker "writing". */
+    @Command
+    fun saveBegin(invoke: Invoke) {
+        val doc = current
+        if (doc == null) {
+            invoke.reject("no document", "NO_DOCUMENT")
+            return
+        }
+        val need = 2 * doc.size + (32L shl 20)
+        val free = try {
+            minOf(StatFs(activity.filesDir.path).availableBytes, StatFs(Environment.getExternalStorageDirectory().path).availableBytes)
+        } catch (e: Exception) {
+            0L
+        }
+        if (free < need) {
+            invoke.reject("not enough space", "NO_SPACE")
+            return
+        }
+        try {
+            writeMarker(SaveCore.Marker(SaveCore.State.WRITING, "", "", null, doc.copy?.toString(), SaveCore.copyName(doc.name)))
+        } catch (e: Exception) {
+            invoke.reject("could not save", "E_SAVE_MARKER")
+            return
+        }
+        invoke.resolve(JSObject())
+    }
+
+    /** Steps 4-6 after the engine's `Saved`: the copy, checked and published; its recent-file id back. */
+    @Command
+    fun publishCopy(invoke: Invoke) {
+        val args = parse(invoke, PublishArgs::class.java) ?: return
+        val doc = current
+        if (doc == null) {
+            invoke.reject("no document", "NO_DOCUMENT")
+            return
+        }
+        Thread({
+            val resolver = activity.contentResolver
+            var pending: Uri? = null
+            try {
+                val name = SaveCore.copyName(doc.name)
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Greenline")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                pending = resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
+                    ?: throw SaveFailed("E_SAVE_PUBLISH")
+                writeMarker(SaveCore.Marker(SaveCore.State.COPYING, args.oldToken, args.newToken, pending.toString(), doc.copy?.toString(), name))
+                val written = MessageDigest.getInstance("SHA-256")
+                val temp = File(args.temp)
+                (resolver.openFileDescriptor(pending, "w") ?: throw SaveFailed("E_SAVE_PUBLISH")).use { pfd ->
+                    FileOutputStream(pfd.fileDescriptor).use { out ->
+                        temp.inputStream().use { input ->
+                            val buf = ByteArray(1 shl 20)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                written.update(buf, 0, n)
+                                out.write(buf, 0, n)
+                            }
+                        }
+                        out.flush()
+                        pfd.fileDescriptor.sync()
+                    }
+                }
+                val read = MessageDigest.getInstance("SHA-256")
+                (resolver.openInputStream(pending) ?: throw SaveFailed("E_SAVE_VERIFY")).use { input ->
+                    val buf = ByteArray(1 shl 20)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        read.update(buf, 0, n)
+                    }
+                }
+                if (!MessageDigest.isEqual(written.digest(), read.digest())) throw SaveFailed("E_SAVE_VERIFY")
+                val m = SaveCore.Marker(SaveCore.State.VERIFIED, args.oldToken, args.newToken, pending.toString(), doc.copy?.toString(), name)
+                writeMarker(m)
+                val id = finishPublish(m)
+                temp.delete()
+                val ret = JSObject()
+                ret.put("recent_id", id)
+                invoke.resolve(ret)
+            } catch (e: Exception) {
+                // the hidden item goes; the temp file stays for "Try again"; the original is untouched
+                pending?.let { try { resolver.delete(it, null, null) } catch (x: Exception) { } }
+                markerFile.delete()
+                invoke.reject("could not save", (e as? SaveFailed)?.code ?: "E_SAVE_PUBLISH")
+            }
+        }, "gl-save-copy").start()
+    }
+
+    /** Step 5 and after: the older copy of this session goes, the new item takes the name and is shown
+     *  to other apps, it goes into Recents, the marker is cleared. Returns the recent-file id. */
+    private fun finishPublish(m: SaveCore.Marker): String? {
+        val resolver = activity.contentResolver
+        val pending = Uri.parse(m.pendingUri ?: return null)
+        m.olderCopyUri?.let { old ->
+            val oldUri = Uri.parse(old)
+            recents.idOf(oldUri)?.let { recents.remove(it) }
+            try { resolver.delete(oldUri, null, null) } catch (e: Exception) { }
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.IS_PENDING, 0)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, m.name)
+        }
+        resolver.update(pending, values, null, null)
+        val id = recents.add(pending, m.name, own = true)
+        current?.copy = pending
+        markerFile.delete()
+        return id
+    }
+
+    /** Start-up (3.4): finish or undo a save the app was killed in. Answers the fixed message code to
+     *  show (or none) and the journal token the app hands to the engine's `journal_drop` (or none). */
+    @Command
+    fun saveRecover(invoke: Invoke) {
+        Thread({
+            val (m, damaged) = readMarker()
+            val next = SaveCore.nextAction(m, damaged)
+            val resolver = activity.contentResolver
+            try {
+                when (next.kind) {
+                    SaveCore.Action.CLEAN_UP -> {
+                        m?.pendingUri?.let { try { resolver.delete(Uri.parse(it), null, null) } catch (e: Exception) { } }
+                        markerFile.delete()
+                    }
+                    SaveCore.Action.PUBLISH -> if (m != null) finishPublish(m)
+                    SaveCore.Action.NOTHING -> {}
+                }
+            } catch (e: Exception) {
+                // the marker stays: tried again at the next start
+            }
+            val ret = JSObject()
+            ret.put("message", next.message ?: org.json.JSONObject.NULL)
+            ret.put("drop", next.dropToken ?: org.json.JSONObject.NULL)
+            invoke.resolve(ret)
+        }, "gl-save-recover").start()
+    }
+
+    /** Share the copy saved this session (ACTION_SEND with its own Uri and a read grant). */
+    @Command
+    fun shareCopy(invoke: Invoke) {
+        val copy = current?.copy
+        if (copy == null) {
+            invoke.reject("nothing saved", "NO_COPY")
+            return
+        }
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, copy)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            activity.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+            invoke.resolve(JSObject())
+        } catch (e: Exception) {
+            invoke.reject("could not share", "E_SHARE")
+        }
+    }
+
     private fun <T> parse(invoke: Invoke, cls: Class<T>): T? = try {
         invoke.parseArgs(cls)
     } catch (e: Exception) {
@@ -314,7 +597,14 @@ class GlFilePlugin(private val activity: Activity) : Plugin(activity) {
             var id = recentId
             var isNew = false
             if (id == null) {
-                val persisted = try {
+                // TL.17: keep read AND write when the provider offers both (picker files), else read only.
+                val writable = !incoming && try {
+                    activity.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    true
+                } catch (e: Exception) {
+                    false
+                }
+                val persisted = writable || try {
                     activity.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     true
                 } catch (e: Exception) {
@@ -322,13 +612,14 @@ class GlFilePlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 if (persisted) {
                     isNew = !recents.has(uri)
-                    id = recents.add(uri, displayName(uri))
+                    id = recents.add(uri, displayName(uri), canWrite = writable)
                 }
             }
             val t0 = SystemClock.elapsedRealtimeNanos()
             var noPermission = false
+            var size = 0L
             val fd = try {
-                activity.contentResolver.openFileDescriptor(uri, "r")?.detachFd()
+                activity.contentResolver.openFileDescriptor(uri, "r")?.also { size = it.statSize }?.detachFd()
             } catch (e: SecurityException) {
                 noPermission = true
                 null
@@ -343,6 +634,10 @@ class GlFilePlugin(private val activity: Activity) : Plugin(activity) {
                 if (noPermission) invoke.reject("permission gone", "NO_PERMISSION")
                 else invoke.reject("could not open the document", "OPEN_FAILED")
             } else {
+                // TL.7: what a marked copy of this document is called, and the copy saved so far this
+                // session (replaced by the next save). Kept here: names never leave this class.
+                val ownCopy = recents.idOf(uri)?.let { recents.canOpen(it, false) } == true
+                current = OpenDoc(displayName(uri), if (ownCopy) uri else null, size, uri, id, incoming)
                 val ret = JSObject()
                 ret.put("fd", fd)
                 ret.put("pick_to_fd_ms", ms)
@@ -365,8 +660,22 @@ class GlFilePlugin(private val activity: Activity) : Plugin(activity) {
 }
 
 @InvokeArg
+class PublishArgs {
+    /** The engine's private temp file (app-private path, no user file name in it). */
+    var temp: String = ""
+    var oldToken: String = ""
+    var newToken: String = ""
+}
+
+@InvokeArg
 class IdArgs {
     var id: String = ""
+}
+
+@InvokeArg
+class TempArgs {
+    /** The engine's private temp file (app-private path, no user file name in it). */
+    var temp: String = ""
 }
 
 @InvokeArg

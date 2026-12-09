@@ -1,6 +1,6 @@
 # Greenline for Android
 
-A PDF viewer for large drawings on Android phones. It is the phone companion to the [Greenline PDF Editor](https://github.com/nabilmunla/greenline-pdf-editor) desktop app.
+A PDF viewer for large drawings on Android phones, with measuring and markup. It is the phone companion to the [Greenline PDF Editor](https://github.com/nabilmunla/greenline-pdf-editor) desktop app.
 
 Greenline is built for big, dense sheets: architectural, structural and MEP drawings with very dense line work.
 
@@ -20,8 +20,12 @@ Greenline is built for big, dense sheets: architectural, structural and MEP draw
   Files opened from attachments usually can't be reopened later, so they don't appear in Recent.
 - **Memory:** the app's memory limits follow your phone's RAM, and it releases memory when Android asks.
 - **Updates:** once a day the app checks this repository for a newer release and offers it on the start screen. One tap downloads it; Android then asks you to install. The download is checked first: it must be this app, a newer version, and signed with the same key. Settings > Updates turns the daily check off.
+- **Measure:** set a sheet's scale from a list or calibrate it on a known dimension, then measure lengths, runs of several segments, perimeters and areas. Metric, or feet and inches with an imperial scale.
+- **Mark up and comment:** pen, line, arrow, rectangle, cloud, text box and note pins, with a list of the comments, measurements and other markups in the file. Choose Select, then tap a markup to move it, change its colour or delete it; undo and redo.
+- **Save and share:** "Save a copy" (the default) puts a marked copy in Downloads/Greenline and leaves the original as it was; "Save into the original" adds the markups to the file itself. When a file cannot be saved into safely, the app saves a copy instead and says why. Share sends a marked copy. Markups are standard PDF annotations: the Greenline PDF Editor on the PC shows the same measurements, and other PDF apps show the markups.
+- **Unsaved work is kept:** markups not yet saved are kept on the phone. If the app is closed or stops, they come back the next time you open the same file.
 
-Markup, comments, measuring and search are planned.
+Search is planned.
 
 ## Install
 1. Download the APK from [Releases](../../releases) and open it on your phone.
@@ -34,8 +38,9 @@ Requirements: Android 11 or later, on a 64-bit ARM phone.
 ## Privacy
 - Greenline has no account and no analytics.
 - Its only network connection is the update check. About once a day while the app is open (and when you tap Check now) it asks GitHub for this repository's latest release. It downloads an update, from GitHub, only when you tap Update. The app sends nothing about you, your phone or your files; GitHub sees your internet address (IP), as any website does. You can turn the daily check off in Settings > Updates.
-- Your files stay where they are; Greenline only reads them.
-- The recent-files list and its thumbnails stay on your phone. They are excluded from backups and from device-to-device transfers.
+- Your files stay where they are. Greenline changes a file only when you choose "Save into the original"; otherwise it saves a marked copy in Downloads/Greenline.
+- Markups you have not saved yet are kept in the app's own storage on your phone until you save them.
+- The recent-files list, its thumbnails and your unsaved markups stay on your phone. They are excluded from backups and from device-to-device transfers, so save your markups before you move to a new phone.
 
 ## Building from source
 **Tools:**

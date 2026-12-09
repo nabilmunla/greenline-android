@@ -106,6 +106,7 @@
     const on = (i) => p.qa("#settings .seg")[i].querySelectorAll("[role=radio]");
     p.checked = () => Array.from(on(0)).filter((b) => b.getAttribute("aria-checked") === "true").map((b) => b.textContent);        // Page direction
     p.checkedUpd = () => Array.from(on(1)).filter((b) => b.getAttribute("aria-checked") === "true").map((b) => b.textContent);     // Updates
+    p.checkedSave = () => Array.from(on(2)).filter((b) => b.getAttribute("aria-checked") === "true").map((b) => b.textContent);    // When saving (TL.18)
     p.status = () => p.$("upd_status");
     p.cmds = (c) => p.fake.calls.invoke.filter((x) => x.cmd === c);
     p.done = () => p.iframe.remove();
@@ -121,7 +122,7 @@
     await test("nothing stored: pageDirection is vertical and updateCheck is on, all() has the defaults", () => withPrefs(null, async (g) => {
       eq(g.get("pageDirection"), "vertical");
       eq(g.get("updateCheck"), "on");
-      eq(JSON.stringify(g.all()), JSON.stringify({ pageDirection: "vertical", updateCheck: "on" }));
+      eq(JSON.stringify(g.all()), JSON.stringify({ pageDirection: "vertical", updateCheck: "on", saveChoice: "ask" }));
     }));
 
     await test("set sideways, then a fresh read (reload) gives sideways", () => withPrefs(null, async (g) => {
@@ -155,12 +156,34 @@
       eq(g.get("pageDirection"), "sideways", "a rejected value leaves the saved one alone");
       eq(g.set("colour", "red"), false);
       eq(g.get("colour"), undefined);
-      eq(JSON.stringify(g.all()), JSON.stringify({ pageDirection: "sideways", updateCheck: "on" }), "no unknown keys");
+      eq(JSON.stringify(g.all()), JSON.stringify({ pageDirection: "sideways", updateCheck: "on", saveChoice: "ask" }), "no unknown keys");
     }));
 
     await test("unknown keys in storage are not returned by all()", () => withPrefs("{\"pageDirection\":\"sideways\",\"other\":1}", async (g) => {
-      eq(JSON.stringify(g.all()), JSON.stringify({ pageDirection: "sideways", updateCheck: "on" }));
+      eq(JSON.stringify(g.all()), JSON.stringify({ pageDirection: "sideways", updateCheck: "on", saveChoice: "ask" }));
     }));
+
+    await test("TL.18 saveChoice: Ask each time by default; copy and into are saved and survive a reload; ask puts it back; other values are ignored", () => withPrefs(null, async (g) => {
+      eq(g.get("saveChoice"), "ask");
+      eq(g.set("saveChoice", "into"), true);
+      eq(g.get("saveChoice"), "into");
+      eq(JSON.parse(stored()).saveChoice, "into", "stored as JSON under gl.prefs");
+      const again = await freshPrefs();
+      try { eq(again.prefs.get("saveChoice"), "into", "after reload"); } finally { again.done(); }
+      eq(g.set("saveChoice", "copy"), true);
+      eq(g.get("saveChoice"), "copy");
+      for (const bad of ["original", "Ask", "", null, true, 1]) eq(g.set("saveChoice", bad), false, JSON.stringify(bad));
+      eq(g.get("saveChoice"), "copy", "a rejected value leaves the saved one alone");
+      eq(g.set("saveChoice", "ask"), true);
+      eq(g.get("saveChoice"), "ask");
+      eq(g.get("pageDirection"), "vertical", "the other prefs are untouched");
+    }));
+
+    await test("TL.18 saveChoice: a stored value that is not allowed gives Ask each time", async () => {
+      for (const raw of ["{\"saveChoice\":\"always\"}", "{\"saveChoice\":7}", "{\"saveChoice\":null}", "{\"saveChoice\":\"Copy\"}"]) {
+        await withPrefs(raw, async (g) => { eq(g.get("saveChoice"), "ask", raw); });
+      }
+    });
 
     await test("updateCheck: off is saved and survives a reload; on puts it back; other values are ignored", () => withPrefs(null, async (g) => {
       eq(g.set("updateCheck", "off"), true);
@@ -221,10 +244,12 @@
       ok(c.width >= 48 && c.height >= 48, "close button " + c.width + "x" + c.height);
     }));
 
-    await test("two rows only: Page direction (Vertical | Sideways) and Updates (On | Off, Check now)", () => withPage({}, null, async (p) => {
+    await test("three rows only: Page direction (Vertical | Sideways), Updates (On | Off, Check now) and When saving (TL.18)", () => withPage({}, null, async (p) => {
       await p.openSettings();
       const rows = p.qa("#settings .setting");
-      eq(rows.length, 2, "two setting rows");
+      eq(rows.length, 3, "three setting rows");
+      eq(rows[2].querySelector("h2").textContent, "When saving");
+      eq(Array.from(rows[2].querySelectorAll(".seg button")).map((b) => b.textContent).join("|"), "Ask each time|Save a copy|Save into the original");
       eq(rows[0].querySelector("h2").textContent, "Page direction");
       eq(rows[0].querySelector("p").textContent, "How you swipe between pages.");
       eq(Array.from(rows[0].querySelectorAll(".seg button")).map((b) => b.textContent).join("|"), "Vertical|Sideways");
@@ -232,15 +257,15 @@
       eq(rows[1].querySelector("p").textContent, "Once a day, Greenline asks GitHub whether a newer version is out. Nothing else is sent.");
       eq(Array.from(rows[1].querySelectorAll(".seg button")).map((b) => b.textContent).join("|"), "On|Off");
       eq(p.$("upd_check").textContent, "Check now");
-      eq(Array.from(p.qa("#settings button")).filter((b) => p.visible(b)).length, 6, "close + two + two choices + Check now, nothing else");
+      eq(Array.from(p.qa("#settings button")).filter((b) => p.visible(b)).length, 9, "close + two + two choices + Check now + three choices, nothing else");
       ok(!p.visible(p.$("upd_set_go")), "no Update button before a check");
       ok(!p.visible(p.$("upd_status")), "no status line before a check");
     }));
 
-    await test("at 360 px both choices are at least 48 px tall and nothing overflows", () => withPage({ width: 360 }, null, async (p) => {
+    await test("at 360 px every choice is at least 48 px tall and nothing overflows", () => withPage({ width: 360 }, null, async (p) => {
       await p.openSettings();
       const bs = p.qa("#settings .seg button");
-      eq(bs.length, 4);
+      eq(bs.length, 7);
       bs.push(p.$("upd_check"));
       for (const b of bs) {
         const r = p.rect(b);
@@ -255,6 +280,40 @@
         ok(r.left >= -0.5 && r.right <= 360.5, el.tagName + "#" + el.id + " spans " + r.left + ".." + r.right);
       }
     }));
+
+    await test("TL.18 When saving: nothing stored shows Ask each time; a tap stores Save a copy, Save into the original, and Ask each time again", () => withPage({}, null, async (p) => {
+      await p.openSettings();
+      eq(p.checkedSave().join("|"), "Ask each time");
+      await p.click(p.$("sv_copy"));
+      eq(p.checkedSave().join("|"), "Save a copy");
+      eq(p.win.GLPrefs.get("saveChoice"), "copy");
+      eq(JSON.parse(stored()).saveChoice, "copy", "stored under gl.prefs");
+      await p.click(p.$("sv_into"));
+      eq(p.checkedSave().join("|"), "Save into the original");
+      eq(p.win.GLPrefs.get("saveChoice"), "into");
+      const on = p.win.getComputedStyle(p.$("sv_into")), off = p.win.getComputedStyle(p.$("sv_ask"));
+      ok(on.backgroundColor !== off.backgroundColor, "the selected one looks selected");
+      await p.click(p.$("sv_ask"));
+      eq(p.checkedSave().join("|"), "Ask each time");
+      eq(p.win.GLPrefs.get("saveChoice"), "ask", "Ask each time is stored, so the save sheet comes back");
+      eq(p.checked().join("|"), "Vertical", "the other rows are untouched");
+      eq(p.checkedUpd().join("|"), "On");
+    }));
+
+    await test("TL.18 When saving: a remembered choice (from the save sheet) shows when Settings opens", async () => {
+      await withPage({}, "{\"saveChoice\":\"into\"}", async (p) => {
+        await p.openSettings();
+        eq(p.checkedSave().join("|"), "Save into the original");
+      });
+      await withPage({}, "{\"saveChoice\":\"copy\"}", async (p) => {
+        await p.openSettings();
+        eq(p.checkedSave().join("|"), "Save a copy");
+        p.win.GLPrefs.set("saveChoice", "into"); // the viewer's sheet stored a new one while Settings was closed
+        await p.back();
+        await p.openSettings();
+        eq(p.checkedSave().join("|"), "Save into the original", "read again on open");
+      });
+    });
 
     await test("nothing saved: Vertical is the selected choice", () => withPage({}, null, async (p) => {
       await p.openSettings();

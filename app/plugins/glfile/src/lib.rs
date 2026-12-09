@@ -117,6 +117,25 @@ impl SaveError {
 }
 
 /// The in-app updater's fixed error codes (task 2b.9).
+/// TL.7: the fixed codes "Save a copy" can end with (Kotlin GlFilePlugin rejections).
+pub const SAVE_CODES: &[&str] = &[
+    "NO_DOCUMENT",
+    "NO_SPACE",
+    "NO_COPY",
+    "E_SAVE_MARKER",
+    "E_SAVE_PUBLISH",
+    "E_SAVE_VERIFY",
+    "E_SHARE",
+    "BAD_ARGS",
+    // TL.17: why a file cannot be saved into (PLAN-TOOLS 3.6)
+    "FROM_OTHER_APP",
+    "READ_GRANT_ONLY",
+    "GRANT_GONE",
+    "STORAGE",
+    // TL.21: the Recents entry a "save into" marker names was removed
+    "NO_ENTRY",
+];
+
 pub const UPDATE_CODES: &[&str] = &[
     "E_UPDATE_NETWORK",
     "E_UPDATE_BAD_RELEASE",
@@ -199,6 +218,80 @@ impl<R: Runtime> GlFile<R> {
     /// Send the app to the background (Back after a file another app sent).
     pub async fn move_to_back(&self) -> Result<serde_json::Value, PickError> {
         self.call("moveToBack", serde_json::json!({})).await
+    }
+
+    // TL.7 "Save a copy" (Kotlin: GlFilePlugin saveBegin / publishCopy / saveRecover / shareCopy, the
+    // decisions in SaveCore.kt). Errors are only the fixed codes in [`SAVE_CODES`].
+
+    /// Step 1: free space for the open document (twice its size plus 32 MB) and the save marker.
+    pub async fn save_begin(&self) -> Result<serde_json::Value, &'static str> {
+        self.save_call("saveBegin", serde_json::json!({})).await
+    }
+
+    /// Steps 4-6: the engine's temp file `temp` into a new item of Downloads/Greenline, checked and
+    /// published. `{ "recent_id": id }`.
+    pub async fn publish_copy(&self, temp: &str, old_token: &str, new_token: &str) -> Result<serde_json::Value, &'static str> {
+        self.save_call("publishCopy", serde_json::json!({ "temp": temp, "oldToken": old_token, "newToken": new_token })).await
+    }
+
+    /// Start-up (3.4): `{ "message": code|null, "drop": token|null }`.
+    pub async fn save_recover(&self) -> Result<serde_json::Value, &'static str> {
+        self.save_call("saveRecover", serde_json::json!({})).await
+    }
+
+    /// TL.17: the open document as a detached fd opened "rw" (the caller owns and closes it), and its
+    /// recent-file id; or a reason code of 3.6.
+    pub async fn open_for_write(&self) -> Result<(i32, String), &'static str> {
+        let v = self.save_call("openForWrite", serde_json::json!({})).await?;
+        Self::fd_and_id(&v)
+    }
+
+    /// TL.21 (R2): after a save into the original ended well (SAVED, then the engine's `SaveDone{ok}`):
+    /// clear the copy-save marker `save_begin` wrote and delete the private temp file `temp`.
+    pub async fn save_end(&self, temp: &str) -> Result<serde_json::Value, &'static str> {
+        self.save_call("saveEnd", serde_json::json!({ "temp": temp })).await
+    }
+
+    /// TL.21 (R6): keep recent entry `id` in a full list while a put-back may need it ("" releases it).
+    pub async fn hold_recent(&self, id: &str) -> Result<serde_json::Value, &'static str> {
+        self.save_call("holdRecent", serde_json::json!({ "id": id })).await
+    }
+
+    /// TL.17 start-up recovery: the file of recent entry `id` as an "rw" fd ("NO_ENTRY" when the entry
+    /// was removed, "GRANT_GONE" when its write grant is gone, "STORAGE" when it cannot be opened).
+    pub async fn open_recent_for_write(&self, id: &str) -> Result<(i32, String), &'static str> {
+        let v = self.save_call("openRecentForWrite", serde_json::json!({ "id": id })).await?;
+        Self::fd_and_id(&v)
+    }
+
+    fn fd_and_id(v: &serde_json::Value) -> Result<(i32, String), &'static str> {
+        let fd = v.get("fd").and_then(|x| x.as_i64()).ok_or("STORAGE")? as i32;
+        let id = v.get("recent_id").and_then(|x| x.as_str()).unwrap_or("").to_owned();
+        Ok((fd, id))
+    }
+
+    /// Share the copy saved in this session.
+    pub async fn share_copy(&self) -> Result<serde_json::Value, &'static str> {
+        self.save_call("shareCopy", serde_json::json!({})).await
+    }
+
+    async fn save_call(&self, cmd: &str, args: serde_json::Value) -> Result<serde_json::Value, &'static str> {
+        #[cfg(target_os = "android")]
+        {
+            use tauri::plugin::mobile::PluginInvokeError;
+            self.handle.run_mobile_plugin_async::<serde_json::Value>(cmd, args).await.map_err(|e| match e {
+                PluginInvokeError::InvokeRejected(r) => {
+                    let code = r.code.as_deref().unwrap_or("");
+                    SAVE_CODES.iter().copied().find(|c| *c == code).unwrap_or("E_SAVE_PUBLISH")
+                }
+                _ => "E_SAVE_PUBLISH",
+            })
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (cmd, args);
+            Err("E_SAVE_UNSUPPORTED")
+        }
     }
 
     async fn call<T: serde::de::DeserializeOwned>(&self, cmd: &str, args: serde_json::Value) -> Result<T, PickError> {

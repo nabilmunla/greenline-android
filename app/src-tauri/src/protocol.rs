@@ -4,6 +4,14 @@
 //! - `GET /tile?page=P&zoom=Z&x0=X&y0=Y&gen=G`: one `TILE_SIZE` x `TILE_SIZE` tile, raw RGBA (4 MiB).
 //!   200 with the pixels; 204 when the engine skipped it (superseded `gen`, or a cancel); 422 with
 //!   `X-Gl-Error: <code>` when the engine refused it; 400 on a malformed query; 503 without an engine.
+//! - `GET /layer?[id=I&]page=P&zoom=Z&x0=X&y0=Y&w=W&h=H&gen=G&rev=R` (TL.6): the live markups of a page
+//!   (made or changed in this session, drawn by the engine) in a see-through `w` x `h` region, straight-alpha
+//!   RGBA, same area convention as a region (`zoom` = device px per point, `x0`/`y0` device px; `w` and `h`
+//!   are required, each 1..=4096). `rev` is the edit revision the page has seen; `id` (optional) is the
+//!   page's own correlation number and is only echoed. 200 with the pixels plus `X-Gl-Gen`, `X-Gl-Rev`
+//!   (the revision the engine drew), `X-Gl-Id` (when sent); 204 (with `X-Gl-Gen`) when the engine drew
+//!   nothing: nothing was ever live on that page, or a newer layer request or a cancel overtook it ("no
+//!   layer"); 422 with `X-Gl-Error` when the engine refused it; 400 on a malformed query; 503 without an engine.
 //! - `GET /img?id=N`: a low-res or fit image the dispatcher stored for the UI (announced by a
 //!   `gl-image` event carrying `id`). Each image can be fetched once; 404 after that or when evicted.
 //!
@@ -13,8 +21,8 @@
 //!
 //! Structure: [`handle`] is the whole request -> [`Reply`] logic over the [`Backend`] trait, with no
 //! Tauri in it, so it is host-testable (`engine/tests/app_protocol.rs` compiles this file with
-//! `cfg(test)` and runs it against the real engine worker). [`TileRouter`] matches engine tile events
-//! to waiting responders by id. Only [`register`] (left out under `cfg(test)`) touches Tauri.
+//! `cfg(test)` and runs it against the real engine worker). [`TileRouter`] matches engine tile and layer
+//! events to waiting responders by id (TL2-1: one counter and one table for Tile, Region and Layer). Only [`register`] (left out under `cfg(test)`) touches Tauri.
 //!
 //! The handler never blocks: it parses, queues a `Request::Tile` and returns; the dispatcher thread
 //! answers the responder when the engine's event arrives.
@@ -34,7 +42,7 @@ use greenline_engine::worker::EngineClient;
 pub const MAX_ZOOM: f32 = 64.0;
 
 /// Headers the page may read on a cross-origin response.
-pub const EXPOSE_HEADERS: &str = "X-Gl-Render-Ms, X-Gl-W, X-Gl-H, X-Gl-Gen, X-Gl-Wait-Ms, X-Gl-Error";
+pub const EXPOSE_HEADERS: &str = "X-Gl-Render-Ms, X-Gl-W, X-Gl-H, X-Gl-Gen, X-Gl-Wait-Ms, X-Gl-Error, X-Gl-Rev, X-Gl-Id";
 
 /// The app page's origin on Android (Tauri 2). Replies are readable by that page only (BUG-20).
 const APP_ORIGIN: &str = "http://tauri.localhost";
@@ -103,10 +111,30 @@ pub struct TileParams {
 const TILE_SIDE: u32 = 1024;
 const MAX_SIDE: u32 = 4096;
 
-/// What the engine answered for one tile.
+/// A parsed `/layer` query (TL.6). The area is a region's: `zoom` device px per point, `x0`/`y0` device px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerParams {
+    /// The page's own correlation number, echoed as `X-Gl-Id`; never sent to the engine (the router's
+    /// counter gives the engine id, TL2-1).
+    pub id: Option<u64>,
+    pub page: i32,
+    pub zoom: f32,
+    pub x0: i32,
+    pub y0: i32,
+    pub w: u32,
+    pub h: u32,
+    pub gen: u64,
+    /// The edit revision the page has seen.
+    pub rev: u64,
+}
+
+/// What the engine answered for one tile, region or layer.
 #[derive(Debug)]
 pub enum TileAnswer {
     Tile { gen: u64, rgba: Vec<u8>, w: u32, h: u32, render_ms: f64 },
+    /// A layer: straight-alpha RGBA drawn at edit revision `rev`.
+    Layer { gen: u64, rev: u64, rgba: Vec<u8>, w: u32, h: u32, render_ms: f64 },
+    /// A tile or layer answered without drawing (superseded, cancelled, or nothing live for a layer).
     Skipped { gen: u64 },
     Error { code: u16 },
     /// The engine thread is gone (or never started).
@@ -130,6 +158,8 @@ pub type TileDone = Box<dyn FnOnce(TileAnswer) + Send + 'static>;
 pub trait Backend {
     /// Queue a tile; `done` is called exactly once (possibly before this returns).
     fn tile(&self, t: TileParams, done: TileDone);
+    /// Queue a layer; `done` is called exactly once (possibly before this returns).
+    fn layer(&self, p: LayerParams, done: TileDone);
     /// Take a stored image out of the store (each id can be taken once).
     fn take_image(&self, id: u64) -> Option<StoredImage>;
 }
@@ -138,6 +168,7 @@ pub trait Backend {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GlRequest {
     Tile(TileParams),
+    Layer(LayerParams),
     Img { id: u64 },
 }
 
@@ -161,6 +192,24 @@ pub fn parse(path: &str, query: Option<&str>) -> Result<GlRequest, Reply> {
             }
             Ok(GlRequest::Tile(t))
         }
+        "/layer" => {
+            let l = LayerParams {
+                id: q.opt_num("id").map_err(|_| bad())?,
+                page: q.num("page").ok_or_else(bad)?,
+                zoom: q.num("zoom").ok_or_else(bad)?,
+                x0: q.num("x0").filter(|v: &i32| v.unsigned_abs() <= MAX_ORIGIN).ok_or_else(bad)?,
+                y0: q.num("y0").filter(|v: &i32| v.unsigned_abs() <= MAX_ORIGIN).ok_or_else(bad)?,
+                // A layer has no default size: the page always says what area it wants.
+                w: q.num("w").ok_or_else(bad)?,
+                h: q.num("h").ok_or_else(bad)?,
+                gen: q.num("gen").ok_or_else(bad)?,
+                rev: q.num("rev").ok_or_else(bad)?,
+            };
+            if l.page < 0 || !(l.zoom > 0.0 && l.zoom <= MAX_ZOOM) || !(1..=MAX_SIDE).contains(&l.w) || !(1..=MAX_SIDE).contains(&l.h) {
+                return Err(bad());
+            }
+            Ok(GlRequest::Layer(l))
+        }
         "/img" => Ok(GlRequest::Img { id: q.num("id").ok_or_else(bad)? }),
         _ => Err(Reply::new(404)),
     }
@@ -176,6 +225,12 @@ pub fn tile_reply(answer: TileAnswer, wait_ms: f64) -> Reply {
                 return Reply { status: 500, ..r };
             }
             r.header("X-Gl-Gen", gen).pixels(rgba, w, h, render_ms)
+        }
+        TileAnswer::Layer { gen, rev, rgba, w, h, render_ms } => {
+            if rgba.len() as u64 != w as u64 * h as u64 * 4 {
+                return Reply { status: 500, ..r };
+            }
+            r.header("X-Gl-Gen", gen).header("X-Gl-Rev", rev).pixels(rgba, w, h, render_ms)
         }
         TileAnswer::Skipped { gen } => Reply { status: 204, ..r }.header("X-Gl-Gen", gen),
         TileAnswer::Error { code } => Reply { status: 422, ..r }.header("X-Gl-Error", code),
@@ -207,6 +262,19 @@ where
             let t0 = Instant::now();
             backend.tile(t, Box::new(move |a| reply(tile_reply(a, t0.elapsed().as_secs_f64() * 1e3))));
         }
+        Ok(GlRequest::Layer(l)) => {
+            let t0 = Instant::now();
+            backend.layer(
+                l,
+                Box::new(move |a| {
+                    let mut r = tile_reply(a, t0.elapsed().as_secs_f64() * 1e3);
+                    if let Some(id) = l.id {
+                        r = r.header("X-Gl-Id", id);
+                    }
+                    reply(r)
+                }),
+            );
+        }
     }
 }
 
@@ -230,6 +298,14 @@ impl<'a> Query<'a> {
     fn num<T: std::str::FromStr>(&self, key: &str) -> Option<T> {
         let v = self.0.iter().find(|(k, _)| *k == key)?.1;
         v.parse().ok()
+    }
+
+    /// An optional number with no default: `Ok(None)` when the key is absent, `Err` when present but not a number.
+    fn opt_num<T: std::str::FromStr>(&self, key: &str) -> Result<Option<T>, ()> {
+        match self.0.iter().find(|(k, _)| *k == key) {
+            None => Ok(None),
+            Some((_, v)) => v.parse().map(Some).map_err(|_| ()),
+        }
     }
 
     /// An optional number: `Ok(default)` when the key is absent, `Err` when present but not a number.
@@ -258,29 +334,50 @@ impl TileRouter {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Take the next id (the one counter of TL2-1: Tile, Region and Layer all use it) and register
+    /// `done` under it. Registered before sending, so the answer can never arrive ahead of its responder.
+    fn register(&self, done: TileDone) -> u64 {
+        let id = self.next_id.fetch_add(1, Relaxed);
+        self.lock().insert(id, done);
+        id
+    }
+
+    /// The send for `id` failed: the engine is gone, so answer its waiter now.
+    fn unsent(&self, id: u64) {
+        if let Some(d) = self.lock().remove(&id) {
+            d(TileAnswer::EngineGone);
+        }
+    }
+
     /// Register `done` and send the tile request. If the engine is gone, `done` gets `EngineGone` now.
     pub fn queue(&self, client: &EngineClient, t: TileParams, done: TileDone) {
-        let id = self.next_id.fetch_add(1, Relaxed);
-        // Registered before sending, so the answer can never arrive ahead of its responder.
-        self.lock().insert(id, done);
+        let id = self.register(done);
         let sent = if t.w == TILE_SIDE && t.h == TILE_SIDE {
             client.send(Request::Tile { id, page: t.page, zoom: t.zoom, x0: t.x0, y0: t.y0, gen: t.gen })
         } else {
             client.send(Request::Region { id, page: t.page, zoom: t.zoom, x0: t.x0, y0: t.y0, w: t.w, h: t.h, gen: t.gen })
         };
         if !sent {
-            if let Some(d) = self.lock().remove(&id) {
-                d(TileAnswer::EngineGone);
-            }
+            self.unsent(id);
         }
     }
 
-    /// Answer the responder an engine tile event belongs to. Returns the event when it is not a tile
-    /// answer (or answers an id nobody waits for), for the caller to route elsewhere.
+    /// Register `done` and send the layer request, with its id from the same counter and the same table
+    /// as tiles (TL2-1). If the engine is gone, `done` gets `EngineGone` now.
+    pub fn queue_layer(&self, client: &EngineClient, l: LayerParams, done: TileDone) {
+        let id = self.register(done);
+        if !client.send(Request::Layer { id, page: l.page, zoom: l.zoom, x0: l.x0, y0: l.y0, w: l.w, h: l.h, gen: l.gen, rev: l.rev }) {
+            self.unsent(id);
+        }
+    }
+
+    /// Answer the responder an engine tile or layer event belongs to. Returns the event when it is not
+    /// such an answer (or answers an id nobody waits for), for the caller to route elsewhere.
     pub fn route(&self, ev: Event) -> Option<Event> {
         let (id, answer) = match ev {
             Event::Tile { id, gen, rgba, w, h, render_ms, .. } => (id, TileAnswer::Tile { gen, rgba, w, h, render_ms }),
-            Event::TileSkipped { id, gen } => (id, TileAnswer::Skipped { gen }),
+            Event::Layer { id, gen, rev, rgba, w, h, render_ms, .. } => (id, TileAnswer::Layer { gen, rev, rgba, w, h, render_ms }),
+            Event::TileSkipped { id, gen } | Event::LayerSkipped { id, gen } => (id, TileAnswer::Skipped { gen }),
             Event::Error { code, tile: Some(id) } => (id, TileAnswer::Error { code: code.code() }),
             other => return Some(other),
         };

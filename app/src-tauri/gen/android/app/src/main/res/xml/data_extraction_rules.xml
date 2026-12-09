@@ -1,14 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- 2bf review finding 10: android:allowBackup="false" stops cloud backup, but Android 12+ still copies
      app data in a device-to-device transfer unless excluded here. The recent-files list (names, URIs)
-     and its thumbnails never leave the phone. NOTE: under gen/android; restore after `tauri android init`. -->
+     and its thumbnails never leave the phone. TL.27: nor do the journals of unsaved work (markups and
+     comment text), the save folder (the save's private temp file, the "save into" marker and backup) and
+     gl_save (the copy-save marker): they name this phone's Recents and MediaStore items. journal/ and
+     save/ are in Tauri's app data folder, which is the app's data folder itself (domain "root").
+     tools/test-config.sh checks every line. NOTE: under gen/android; restore all of these lines after
+     `tauri android init`. -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="gl_recents.xml" />
         <exclude domain="file" path="gl_thumbs/" />
+        <exclude domain="root" path="journal/" />
+        <exclude domain="root" path="save/" />
+        <exclude domain="file" path="gl_save/" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="gl_recents.xml" />
         <exclude domain="file" path="gl_thumbs/" />
+        <exclude domain="root" path="journal/" />
+        <exclude domain="root" path="save/" />
+        <exclude domain="file" path="gl_save/" />
     </device-transfer>
 </data-extraction-rules>

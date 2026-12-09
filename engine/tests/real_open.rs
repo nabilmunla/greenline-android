@@ -46,7 +46,7 @@ fn real_open() {
         path.to_str().unwrap().into()
     };
     eprintln!("open {}", if open_path.starts_with("/proc") { "by fd" } else { "by path" });
-    assert!(e.send(Request::Open { path: open_path }));
+    assert!(e.send(Request::Open { path: open_path, journal: None }));
     assert!(e.send(Request::ShowPage { page: 0, fit_width: FIT_WIDTH }));
     let mut fit = None;
     loop {

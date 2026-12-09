@@ -13,11 +13,22 @@
 //!   failure (the worker drops the old document before opening), or, on Close, released by a fence: a
 //!   tile request queued after `Close`, which the worker always answers, and only after the Close.
 //!
+//! - Markup calls (TL.6, `markup.rs`): `Annots`, `Edit`, `Undo`, `Redo`, `Scales` and `Save` are answered
+//!   one by one by the worker, in the order sent, so each command queues a waiter ([`Host::call`]) and
+//!   the dispatcher completes the oldest waiter of the answer's kind (an `Error` goes to the oldest waiter).
+//!   The worker's `SaveProgress`, `Reload` and `Restored` events go to the page as `gl-save-progress`,
+//!   `gl-reload` and `gl-restored` (also with `doc`). `AnnotIndex` (TL.11) is not a call: its page events
+//!   go out as `gl-annot-index` and `gl-annot-index-done` (with `doc` and the request's `run`). The journal folder is `<app data dir>/journal`
+//!   (empty journals are swept at start-up); the save's temp file is `<app data dir>/save/save.tmp`.
+//!
 //! Confidentiality: nothing here logs. The fd path is a number; events carry numbers and fixed codes.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::saveinto_core::{Gate, IntoBase};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
 use greenline_engine::api::{ErrorCode, Event, MemReason, Request, Stage};
@@ -25,9 +36,10 @@ use greenline_engine::api::{ErrorCode, Event, MemReason, Request, Stage};
 use greenline_engine::results::reason_name;
 use greenline_engine::worker::{Engine, EngineClient, Stats};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
-use crate::protocol::{Backend, StoredImage, TileDone, TileParams, TileRouter};
+use crate::protocol::{Backend, LayerParams, StoredImage, TileDone, TileParams, TileRouter};
+use crate::wire::JsIndexItem;
 
 /// Low-res / fit images kept for the page to fetch. Each is taken on fetch; this only bounds what an
 /// unfetched backlog can hold (a 1600 px fit image of a tall page is ~15 MB).
@@ -53,12 +65,44 @@ struct DocSlot {
     /// The fd of an `Open` the worker has not answered yet.
     opening: Option<OwnedFd>,
     open_wait: Option<mpsc::Sender<OpenOutcome>>,
+    /// TL.17: the current document's base for "Save into the original" (length and fingerprint at
+    /// open, and this session's own tail).
+    into_base: Option<IntoBase>,
 }
 
 #[derive(Default)]
 struct Images {
     next_id: u64,
     items: VecDeque<(u64, StoredImage)>,
+}
+
+/// Which answer a markup call waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallKind {
+    /// `Annots` -> `Event::Annots`.
+    Annots,
+    /// `Edit`, `Undo` or `Redo` -> `Event::Edited`.
+    Edit,
+    /// `Scales` -> `Event::Scales`.
+    Scales,
+    /// `PageInfo` -> `Event::PageInfo` (TL.22).
+    PageInfo,
+    /// `Save` -> `Event::Saved`.
+    Save,
+}
+
+/// What a markup call is answered with: the engine's event, or its error code.
+pub type CallResult = Result<Event, ErrorCode>;
+
+struct Call {
+    kind: CallKind,
+    tx: mpsc::Sender<CallResult>,
+}
+
+/// Errors the worker answers a markup call with (as opposed to a page read or an open, which go to the
+/// page as `gl-error`). Only taken as a call's answer while a call is waiting.
+fn is_call_error(c: ErrorCode) -> bool {
+    !matches!(c, ErrorCode::OpenFailed | ErrorCode::ReadFailed | ErrorCode::RenderFailed)
 }
 
 pub struct Host {
@@ -72,6 +116,18 @@ pub struct Host {
     doc_seq: AtomicU64,
     /// The page the worker last put in direct mode (for the measurement screen).
     direct: Mutex<Option<DirectState>>,
+    /// Markup calls waiting for the worker's answer, oldest first (the worker answers them in order).
+    calls: Mutex<VecDeque<Call>>,
+    /// `<app data dir>/journal`: the journals of unsaved work (the engine keeps one per document).
+    journal_dir: PathBuf,
+    /// `<app data dir>/save/save.tmp`: where `Save` writes (app-private, no user file name in the path).
+    save_path: PathBuf,
+    /// `(doc, steps)` of the last `Restored` event, for a page that asks after the event went by.
+    restored: Mutex<Option<(u64, u32)>>,
+    /// TL.21 (R3): start-up recovery of a "save into" marker is running (no save into, opens wait).
+    into_gate: Arc<Gate>,
+    /// TL.21 (R8): the last `Saved` was incremental (the original's bytes plus a tail).
+    last_incremental: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +154,10 @@ impl Backend for Host {
         self.tiles.queue(&self.client, t, done);
     }
 
+    fn layer(&self, p: LayerParams, done: TileDone) {
+        self.tiles.queue_layer(&self.client, p, done);
+    }
+
     fn take_image(&self, id: u64) -> Option<StoredImage> {
         let mut g = lock(&self.images);
         let i = g.items.iter().position(|(k, _)| *k == id)?;
@@ -119,7 +179,8 @@ impl Host {
         slot.opening = Some(fd);
         slot.open_wait = Some(tx);
         self.client.cancel();
-        if !self.client.send(Request::Open { path }) {
+        let journal = Some(self.journal_dir.to_string_lossy().into_owned());
+        if !self.client.send(Request::Open { path, journal }) {
             slot.opening = None;
             slot.open_wait = None;
             return Err("E_ENGINE");
@@ -171,6 +232,115 @@ impl Host {
         self.client.supersede_regions(gen.saturating_add(1));
     }
 
+    /// Queue a markup call: register a waiter for the answer of `kind`, then send `req`. Both happen under
+    /// the waiters' lock, so the waiters' order is the order the worker receives the requests (it answers
+    /// them in that order). `Err("E_ENGINE")` if the engine has stopped. The receiver gets the engine's
+    /// event, or its error code; it is dropped (so `recv` fails) if the engine stops first.
+    pub fn call(&self, kind: CallKind, req: Request) -> Result<mpsc::Receiver<CallResult>, &'static str> {
+        let (tx, rx) = mpsc::channel();
+        let mut q = lock(&self.calls);
+        q.push_back(Call { kind, tx });
+        if !self.client.send(req) {
+            q.pop_back();
+            return Err("E_ENGINE");
+        }
+        Ok(rx)
+    }
+
+    /// Send a request that is not answered (`SaveDone`). False if the engine has stopped.
+    pub fn send(&self, req: Request) -> bool {
+        self.client.send(req)
+    }
+
+    /// `<app data dir>/journal`.
+    /// TL.17: the fd the viewer reads the current document through, and its "save into" base.
+    pub fn into_target(&self) -> Option<(i32, IntoBase)> {
+        let slot = lock(&self.doc);
+        Some((slot.current.as_ref()?.as_raw_fd(), slot.into_base?))
+    }
+
+    /// TL.17: after a good save into the original, this session's tail has this length.
+    pub fn set_into_tail(&self, tail: u64) {
+        if let Some(b) = lock(&self.doc).into_base.as_mut() {
+            b.tail = tail;
+        }
+    }
+
+    /// TL.24: a second fd on the current document (for `reopen`: the same file again, no Recents id or
+    /// Uri needed). None when no document is open.
+    pub fn dup_current(&self) -> Option<OwnedFd> {
+        lock(&self.doc).current.as_ref()?.try_clone().ok()
+    }
+
+    /// TL.21 (R3): start-up recovery of a "save into" marker.
+    pub fn into_gate(&self) -> Arc<Gate> {
+        self.into_gate.clone()
+    }
+
+    /// TL.21 (R8): what the last `save_copy`'s `Saved` said (false before any, and after a failed one).
+    pub fn set_last_incremental(&self, v: bool) {
+        self.last_incremental.store(v, Relaxed);
+    }
+
+    pub fn last_incremental(&self) -> bool {
+        self.last_incremental.load(Relaxed)
+    }
+
+    pub fn journal_dir(&self) -> &Path {
+        &self.journal_dir
+    }
+
+    /// `<app data dir>/save/save.tmp`: where `save_copy` writes. TL.7's publish step reads it from here.
+    pub fn save_path(&self) -> &Path {
+        &self.save_path
+    }
+
+    /// How many unsaved steps the journal brought back when the current document opened (0: none, or
+    /// already taken). For a page that was not yet listening when `gl-restored` went by.
+    pub fn take_restored(&self) -> u32 {
+        let doc = self.doc();
+        let mut r = lock(&self.restored);
+        match r.take() {
+            Some((d, steps)) if d == doc => steps,
+            _ => 0,
+        }
+    }
+
+    /// Give a markup answer to the waiter it belongs to. Returns the event when it is not one (the
+    /// caller routes it elsewhere).
+    fn answer_call(&self, ev: Event) -> Option<Event> {
+        // What the event answers: a kind of call, or (an error) the oldest waiting call of any kind.
+        let answers: Result<CallKind, ErrorCode> = match &ev {
+            Event::Annots { .. } => Ok(CallKind::Annots),
+            Event::Edited { .. } => Ok(CallKind::Edit),
+            Event::Scales { .. } => Ok(CallKind::Scales),
+            Event::PageInfo { .. } => Ok(CallKind::PageInfo),
+            Event::Saved { .. } => Ok(CallKind::Save),
+            Event::Error { code, tile: None } if is_call_error(*code) => Err(*code),
+            _ => return Some(ev),
+        };
+        let call = {
+            let mut q = lock(&self.calls);
+            match answers {
+                Ok(kind) => q.iter().position(|c| c.kind == kind).and_then(|i| q.remove(i)),
+                Err(_) => q.pop_front(),
+            }
+        };
+        match (call, answers) {
+            (Some(c), Ok(_)) => {
+                let _ = c.tx.send(Ok(ev));
+                None
+            }
+            (Some(c), Err(code)) => {
+                let _ = c.tx.send(Err(code));
+                None
+            }
+            // An answer nobody waits for: a success is dropped, an error still reaches the page.
+            (None, Ok(_)) => None,
+            (None, Err(_)) => Some(ev),
+        }
+    }
+
     fn doc(&self) -> u64 {
         self.doc_seq.load(Relaxed)
     }
@@ -197,9 +367,14 @@ impl Host {
             let opened = slot.opening.take();
             let released = match outcome {
                 // The new fd becomes current; the previous document's fd is released.
-                Ok(_) => std::mem::replace(&mut slot.current, opened),
+                Ok(_) => {
+                    // TL.17: the base of "Save into the original" is the file as opened now.
+                    slot.into_base = opened.as_ref().and_then(|fd| IntoBase::of_fd(fd.as_raw_fd()));
+                    std::mem::replace(&mut slot.current, opened)
+                }
                 // Failed: the worker has no document now; release both fds.
                 Err(_) => {
+                    slot.into_base = None;
                     drop(slot.current.take());
                     opened
                 }
@@ -209,6 +384,7 @@ impl Host {
         drop(released);
         lock(&self.images).items.clear();
         *lock(&self.direct) = None;
+        *lock(&self.restored) = None;
         let doc = self.doc_seq.fetch_add(1, Relaxed) + 1;
         let _ = wait.send(outcome.map(|(pages, open_ms)| Opened { pages, open_ms, doc }));
         true
@@ -217,6 +393,7 @@ impl Host {
     /// Route one engine event (dispatcher thread).
     fn dispatch(&self, app: &AppHandle, ev: Event) {
         let Some(ev) = self.tiles.route(ev) else { return };
+        let Some(ev) = self.answer_call(ev) else { return };
         let doc = self.doc();
         match ev {
             Event::Opened { pages, open_ms } => {
@@ -244,7 +421,22 @@ impl Host {
             Event::MemoryReleased { reason, had_list, rss_mb } => {
                 emit(app, "gl-memory", MemoryMsg { doc, reason: reason_name(reason), had_list, rss_mb })
             }
-            // Tile answers were consumed by the router; anything added later is ignored here.
+            // A `Save` is writing (the answer, `Saved`, went to its waiter).
+            Event::SaveProgress { bytes, elapsed_ms } => emit(app, "gl-save-progress", SaveProgressMsg { doc, bytes, elapsed_ms }),
+            // The worker lost a markup of this session after a save: the page opens the file again at the
+            // same page (the journal brings the markups back).
+            Event::Reload => emit(app, "gl-reload", DocMsg { doc }),
+            // Right after `Opened`: unsaved work from the journal was applied again.
+            Event::Restored { steps } => {
+                *lock(&self.restored) = Some((doc, steps));
+                emit(app, "gl-restored", RestoredMsg { doc, steps })
+            }
+            // The comments list (TL.11): the index streams page by page, with the request's `run`.
+            Event::AnnotIndexPage { run, page, items } => {
+                emit(app, "gl-annot-index", IndexPageMsg { doc, run, page, items: items.iter().map(JsIndexItem::from).collect() })
+            }
+            Event::AnnotIndexDone { run, pages, failed } => emit(app, "gl-annot-index-done", IndexDoneMsg { doc, run, pages, failed }),
+            // Tile, layer and markup answers were consumed above; anything added later is ignored here.
             _ => {}
         }
     }
@@ -265,6 +457,9 @@ impl Host {
     /// The engine thread has gone: fail every waiter.
     fn engine_gone(&self) {
         self.tiles.fail_all();
+        // Dropping the waiters' senders fails every markup call's `recv`.
+        lock(&self.calls).clear();
+        *lock(&self.restored) = None;
         let mut slot = lock(&self.doc);
         if let Some(w) = slot.open_wait.take() {
             let _ = w.send(Err(ErrorCode::OpenFailed));
@@ -359,8 +554,48 @@ struct MemoryMsg {
     rss_mb: f64,
 }
 
+/// `gl-save-progress`: a save is writing; `bytes` written so far.
+#[derive(Clone, Serialize)]
+struct SaveProgressMsg {
+    doc: u64,
+    bytes: u64,
+    elapsed_ms: f64,
+}
+
+/// `gl-restored`: `steps` records of unsaved work from the journal were applied when the document opened.
+#[derive(Clone, Serialize)]
+struct RestoredMsg {
+    doc: u64,
+    steps: u32,
+}
+
+/// `gl-annot-index`: the comments list's rows of one page (only pages that have markups are sent).
+#[derive(Clone, Serialize)]
+struct IndexPageMsg {
+    doc: u64,
+    run: u64,
+    page: i32,
+    items: Vec<JsIndexItem>,
+}
+
+/// `gl-annot-index-done`: the run went through every page (`failed` of `pages` could not be read).
+#[derive(Clone, Serialize)]
+struct IndexDoneMsg {
+    doc: u64,
+    run: u64,
+    pages: i32,
+    failed: i32,
+}
+
 /// Start the engine and the dispatcher. The returned host goes into Tauri state.
 pub fn start(app: AppHandle) -> std::io::Result<Arc<Host>> {
+    // App-private folders (TL.6): the journals of unsaved work and the save's temp file. Empty journals
+    // (a header and no step) are removed now; a journal with steps is never removed by age.
+    let data = app.path().app_data_dir().map_err(|_| std::io::Error::other("no app data folder"))?;
+    let (journal_dir, save_dir) = (data.join("journal"), data.join("save"));
+    let _ = std::fs::create_dir_all(&journal_dir);
+    let _ = std::fs::create_dir_all(&save_dir);
+    let _ = greenline_engine::journal::sweep_empty(&journal_dir);
     // Memory limits by the phone's RAM (task 2c.2b): 1,500 / 2,300 MB on the 16 GB test phone.
     let engine = Engine::start_with(greenline_engine::guard::GuardConfig::for_device())?;
     let host = Arc::new(Host {
@@ -370,6 +605,12 @@ pub fn start(app: AppHandle) -> std::io::Result<Arc<Host>> {
         doc: Mutex::new(DocSlot::default()),
         doc_seq: AtomicU64::new(0),
         direct: Mutex::new(None),
+        calls: Mutex::new(VecDeque::new()),
+        journal_dir,
+        save_path: save_dir.join("save.tmp"),
+        restored: Mutex::new(None),
+        into_gate: Arc::new(Gate::default()),
+        last_incremental: AtomicBool::new(false),
     });
     let h = host.clone();
     std::thread::Builder::new().name("gl-dispatch".into()).spawn(move || {

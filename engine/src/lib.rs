@@ -29,18 +29,38 @@
 pub mod api;
 pub mod diag;
 mod draw;
+pub mod edit;
 pub mod guard;
+pub mod journal;
+pub mod mappear;
 pub mod mem;
 pub mod view;
 pub mod worker;
 pub mod open;
 pub mod results;
+pub mod saveback;
+pub mod sha256;
+
+/// Test hooks (TL.4b belt). Off unless a test turns them on; nothing in the app touches them.
+#[doc(hidden)]
+pub mod test_hooks {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(crate) static DROP_ONE: AtomicBool = AtomicBool::new(false);
+
+    /// After the next saves' mark / clear, take one live annotation out of the open document (a lost
+    /// session object), so the belt check after the save must catch it.
+    pub fn drop_one_after_clear(on: bool) {
+        DROP_ONE.store(on, Ordering::SeqCst);
+    }
+}
 
 use std::fmt;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::time::Instant;
 
+use mupdf::pdf::PdfDocument;
 use mupdf::{Colorspace, Device, Document, IRect, Matrix, Pixmap, Rect};
 
 /// Re-exported so callers of [`Doc::build_display_list_with_cookie`] can name it.
@@ -237,6 +257,34 @@ pub fn open_fd_document(fd: i32) -> Result<Document> {
     Ok(unsafe { std::mem::transmute::<*mut mupdf_sys::fz_document, Document>(p) })
 }
 
+extern "C" {
+    /// engine/csrc/save.c: `pdf_save_snapshot` inside fz_try. 0 ok, 1 not a PDF, 2 repaired (no
+    /// incremental save), 3 MuPDF error.
+    fn gl_pdf_save_snapshot(ctx: *mut mupdf_sys::fz_context, doc: *mut mupdf_sys::fz_document, path: *const std::ffi::c_char) -> i32;
+}
+
+/// The incremental save of the engine (TL.0, AUDIT D8): the original's bytes, then one tail with every
+/// change of the session, written to `path`, which must be a new or EMPTY file (the save copies the
+/// original into it first, then appends). Uses MuPDF's snapshot save, which leaves the open document's
+/// save base where it was, so any number of saves from one open document each give a clean file whose
+/// tail starts at the original's length. A plain incremental save must never be used (it moves the base:
+/// every file after the first would open only by repair). The document stays "dirty" for MuPDF.
+///
+/// Errors carry no text from MuPDF (it may hold the path): `E_NOT_PDF`, `E_REPAIRED` (a file repaired on
+/// open cannot be saved incrementally, D6), `E_SAVE_FAILED`, `E_PATH`.
+pub fn save_incremental(doc: &Document, path: &Path) -> Result<()> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| Error::Invalid("E_PATH"))?;
+    // SAFETY: `Document` is exactly its `*mut fz_document` (size assert above); the pointer is read, not
+    // taken, and stays owned by `doc`, which outlives the call. The context is this thread's.
+    let raw = unsafe { *(doc as *const Document as *const *mut mupdf_sys::fz_document) };
+    match unsafe { gl_pdf_save_snapshot(guard::ctx(), raw, c.as_ptr()) } {
+        0 => Ok(()),
+        1 => Err(Error::Invalid("E_NOT_PDF")),
+        2 => Err(Error::Invalid("E_REPAIRED")),
+        _ => Err(Error::Invalid("E_SAVE_FAILED")),
+    }
+}
+
 fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
@@ -247,10 +295,33 @@ fn ms_since(t: Instant) -> f64 {
 /// An open document. Not `Send`, not `Sync`: keep it on the thread that opened it.
 pub struct Doc {
     inner: Document,
+    /// The same document seen as a PDF (its own reference to it), for annotations and saving (TL.1).
+    /// None for other formats.
+    pdf: Option<PdfDocument>,
+    /// Live annotations by page (TL.2): object numbers drawn in the layer, left out of lists and tiles.
+    live: std::cell::RefCell<std::collections::HashMap<i32, Vec<i32>>>,
+    /// The path it was opened from (`/proc/self/fd/N` for an fd) and the file's size then.
+    path: String,
+    size: u64,
     rgb: Colorspace,
     page_count: i32,
     open_ms: f64,
     _not_send: PhantomData<*const ()>,
+}
+
+/// A second owning handle on `doc`'s fz_document (one more reference), as a `PdfDocument` if it is a PDF.
+fn pdf_view(doc: &Document) -> Option<PdfDocument> {
+    // SAFETY: `Document` is exactly its pointer (size assert above). fz_keep_document adds the reference
+    // the new `Document` owns and drops; the original keeps its own.
+    unsafe {
+        let raw = *(doc as *const Document as *const *mut mupdf_sys::fz_document);
+        if mupdf_sys::pdf_specifics(guard::ctx(), raw).is_null() {
+            return None;
+        }
+        let kept = mupdf_sys::fz_keep_document(guard::ctx(), raw);
+        let second = std::mem::transmute::<*mut mupdf_sys::fz_document, Document>(kept);
+        PdfDocument::try_from(second).ok()
+    }
 }
 
 impl Doc {
@@ -265,8 +336,195 @@ impl Doc {
             None => Document::open(path.as_ref())?,
         };
         let page_count = inner.page_count()?;
+        let pdf = pdf_view(&inner);
+        let size = match fd_of_proc_path(path.as_ref()) {
+            Some(fd) => {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(fd, &mut st) } == 0 {
+                    st.st_size as u64
+                } else {
+                    0
+                }
+            }
+            None => std::fs::metadata(path.as_ref()).map(|m| m.len()).unwrap_or(0),
+        };
         let open_ms = ms_since(t);
-        Ok(Doc { inner, rgb: Colorspace::device_rgb(), page_count, open_ms, _not_send: PhantomData })
+        Ok(Doc {
+            inner,
+            pdf,
+            live: Default::default(),
+            path: path.as_ref().to_string_lossy().into_owned(),
+            size,
+            rgb: Colorspace::device_rgb(),
+            page_count,
+            open_ms,
+            _not_send: PhantomData,
+        })
+    }
+
+    /// The document as a PDF (annotations, saving). None if it is not a PDF.
+    pub fn pdf(&self) -> Option<&PdfDocument> {
+        self.pdf.as_ref()
+    }
+
+    /// True if this is a PDF whose permissions allow markups (tools are off otherwise).
+    pub fn can_annotate(&self) -> bool {
+        extern "C" {
+            fn gl_pdf_can_annotate(ctx: *mut mupdf_sys::fz_context, doc: *mut mupdf_sys::fz_document) -> i32;
+        }
+        // SAFETY: see `pdf_view`; the C side catches every MuPDF error.
+        unsafe { gl_pdf_can_annotate(guard::ctx(), *(&self.inner as *const Document as *const *mut mupdf_sys::fz_document)) != 0 }
+    }
+
+    /// The engine's incremental save of this document (see [`save_incremental`]).
+    /// The engine's incremental save of this document (see [`save_incremental`]). TL.4b: every pending
+    /// appearance of the pages with live annotations is finished first (nothing may be created during
+    /// the save: the clear after it would drop it), then the snapshot save runs between MuPDF's xref
+    /// mark and clear (csrc/save.c), so what the writer loaded is let go again.
+    pub fn save_incremental(&self, path: &Path) -> Result<()> {
+        if let Some(pdf) = self.pdf.as_ref() {
+            let pages: Vec<i32> = self.live.borrow().keys().copied().collect();
+            for page in pages {
+                pdf.load_pdf_page(page)?.update()?;
+            }
+        }
+        let res = save_incremental(&self.inner, path);
+        if res.is_ok() && test_hooks::DROP_ONE.load(std::sync::atomic::Ordering::SeqCst) {
+            self.drop_one_live_reference();
+        }
+        res
+    }
+
+    /// The `/NM` names (sorted) of every annotation on each page that has live annotations: what the
+    /// session made or touched (TL.4b belt: compared before and after a save).
+    pub fn session_marks(&self) -> Vec<(i32, Vec<String>)> {
+        let Some(pdf) = self.pdf.as_ref() else { return Vec::new() };
+        let mut pages: Vec<i32> = self.live.borrow().keys().copied().collect();
+        pages.sort();
+        pages
+            .into_iter()
+            .map(|page| {
+                let mut v: Vec<String> = Vec::new();
+                if let Ok(p) = pdf.load_pdf_page(page) {
+                    for a in p.annotations() {
+                        v.push(a.object().get_dict("NM").ok().flatten().and_then(|o| o.as_string().ok()).unwrap_or_default());
+                    }
+                }
+                v.sort();
+                (page, v)
+            })
+            .collect()
+    }
+
+    /// Test hook only: take the first live annotation's reference out of its page (a lost object).
+    fn drop_one_live_reference(&self) {
+        let Some(pdf) = self.pdf.as_ref() else { return };
+        let first = self.live.borrow().iter().find_map(|(p, v)| v.first().map(|n| (*p, *n)));
+        let Some((page, num)) = first else { return };
+        let Ok(po) = pdf.find_page(page) else { return };
+        if let Ok(Some(mut arr)) = po.get_dict("Annots") {
+            let n = arr.len().unwrap_or(0);
+            for i in 0..n {
+                let hit = arr.get_array(i as i32).ok().flatten().is_some_and(|o| o.as_indirect().ok() == Some(num));
+                if hit {
+                    let _ = arr.array_delete(i as i32);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The size of the file the document was opened from, at open (the base length of 3.6).
+    pub fn file_size(&self) -> u64 {
+        self.size
+    }
+
+    /// Objects in the document (the save need grows with it, TL0-2).
+    pub fn object_count(&self) -> u64 {
+        self.pdf.as_ref().and_then(|p| p.xref_len().ok()).unwrap_or(0) as u64
+    }
+
+    /// False for a file MuPDF repaired on open (D6): it can only be written in full.
+    pub fn can_save_incrementally(&self) -> bool {
+        self.pdf.as_ref().is_some_and(|p| p.can_be_saved_incrementally())
+    }
+
+    /// Write the whole document to `path` (no clean-up, no recompression): only for a repaired file.
+    /// The error carries no MuPDF text (it may hold the path).
+    pub fn save_full(&self, path: &Path) -> Result<()> {
+        let pdf = self.pdf.as_ref().ok_or(Error::Invalid("E_NOT_PDF"))?;
+        let p = path.to_str().ok_or(Error::Invalid("E_PATH"))?;
+        pdf.save_with_options(p, mupdf::pdf::PdfWriteOptions::default()).map_err(|_| Error::Invalid("E_SAVE_FAILED"))
+    }
+
+    /// `len` bytes of the original file at `off` (read with pread on the fd for an fd-opened document).
+    fn read_original(&self, off: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        let file;
+        let fd = match fd_of_proc_path(Path::new(&self.path)) {
+            Some(fd) => fd,
+            None => {
+                file = std::fs::File::open(&self.path)?;
+                std::os::fd::AsRawFd::as_raw_fd(&file)
+            }
+        };
+        let mut done = 0;
+        while done < len {
+            // SAFETY: the buffer is valid for its length; pread does not move the fd's offset.
+            let n = unsafe { libc::pread(fd, buf[done..].as_mut_ptr().cast(), len - done, (off + done as u64) as libc::off_t) };
+            if n <= 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            done += n as usize;
+        }
+        Ok(buf)
+    }
+
+    /// PLAN-TOOLS 3.3 step 3: open the written file fresh as a second document and check it: same page
+    /// count; every page with live annotations holds the same annotations (by `/NM`, and as many); when
+    /// incremental, at least the original's size and the first and last 64 KB of the original part equal
+    /// the original's. Then it is dropped.
+    pub fn check_saved(&self, saved: &Path, incremental: bool) -> Result<()> {
+        let bad = || Error::Invalid("E_SAVE_CHECK");
+        let pdf = self.pdf.as_ref().ok_or_else(bad)?;
+        let fresh = PdfDocument::open(saved.to_str().ok_or_else(bad)?).map_err(|_| bad())?;
+        if fresh.page_count().map_err(|_| bad())? != self.page_count {
+            return Err(bad());
+        }
+        let names = |d: &PdfDocument, page: i32| -> Result<Vec<String>> {
+            let p = d.load_pdf_page(page)?;
+            let mut v: Vec<String> = Vec::new();
+            for a in p.annotations() {
+                v.push(a.object().get_dict("NM")?.and_then(|o| o.as_string().ok()).unwrap_or_default());
+            }
+            v.sort();
+            Ok(v)
+        };
+        let pages: Vec<i32> = self.live.borrow().keys().copied().collect();
+        for page in pages {
+            if names(pdf, page)? != names(&fresh, page).map_err(|_| bad())? {
+                return Err(bad());
+            }
+        }
+        drop(fresh);
+        if incremental {
+            let len = std::fs::metadata(saved).map_err(|_| bad())?.len();
+            if len < self.size {
+                return Err(bad());
+            }
+            let edge = self.size.min(64 * 1024);
+            let mut f = std::fs::File::open(saved).map_err(|_| bad())?;
+            for off in [0, self.size - edge] {
+                use std::io::{Read, Seek, SeekFrom};
+                let want = self.read_original(off, edge as usize).map_err(|_| bad())?;
+                let mut got = vec![0u8; edge as usize];
+                f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(&mut got)).map_err(|_| bad())?;
+                if got != want {
+                    return Err(bad());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn page_count(&self) -> i32 {
@@ -326,13 +584,20 @@ impl Doc {
         let (p, _b, load_ms) = self.load(page)?;
         let t = Instant::now();
         let tile = new_tile(&self.rgb, x0, y0)?;
-        draw::draw(draw::Source::Page(&p), &tile, &Matrix::new_scale(zoom, zoom), None)?;
+        let live = self.live(page);
+        draw::draw(draw::Source::Page(&p, &live), &tile, &Matrix::new_scale(zoom, zoom), None)?;
         let render_ms = ms_since(t);
         finish(&tile, load_ms, render_ms)
     }
 
-    /// Read the whole page once into a display list (annotations included), as glspike `dl` did.
+    /// Read the whole page once into a display list (annotations included, live ones left out), as
+    /// glspike `dl` did.
     pub fn build_display_list(&self, page: i32) -> Result<BuiltList> {
+        let live = self.live(page);
+        if !live.is_empty() {
+            let cookie = Cookie::new()?;
+            return self.build_display_list_with_cookie(page, &cookie);
+        }
         let (p, b, load_ms) = self.load(page)?;
         let t = Instant::now();
         let inner = p.to_display_list(true)?;
@@ -353,15 +618,57 @@ impl Doc {
         let (p, b, load_ms) = self.load(page)?;
         let t = Instant::now();
         let mut inner = mupdf::DisplayList::new(Rect { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 })?;
-        {
+        let live = self.live(page);
+        if live.is_empty() {
             let dev = Device::from_display_list(&mut inner)?;
             p.run_with_cookie(&dev, &Matrix::IDENTITY, cookie)?;
+        } else {
+            // TL.2: the live annotations are drawn in the layer, never in the list.
+            draw::record(&inner, &p, cookie, &live)?;
         }
         let list_ms = ms_since(t);
         Ok(BuiltList {
             list: DisplayList { inner, bounds: b, _not_send: PhantomData },
             timings: ListTimings { load_ms, list_ms },
         })
+    }
+
+    /// Object numbers of the live annotations of `page` (made or changed in this session: drawn in the
+    /// layer, left out of the page list and direct draws). Empty when nothing on the page is live.
+    pub fn live(&self, page: i32) -> Vec<i32> {
+        self.live.borrow().get(&page).cloned().unwrap_or_default()
+    }
+
+    /// Mark annotation object `num` on `page` live. True if it was not live before.
+    pub(crate) fn mark_live(&self, page: i32, num: i32) -> bool {
+        let mut m = self.live.borrow_mut();
+        let v = m.entry(page).or_default();
+        if v.contains(&num) {
+            return false;
+        }
+        v.push(num);
+        true
+    }
+
+    /// The live annotations of `page` drawn alone into a see-through `w` x `h` region at `zoom`
+    /// (top-left pixel `x0`, `y0`): RGBA with straight (not premultiplied) alpha, transparent where
+    /// nothing is drawn. None when nothing on the page is live. Same abort rule as the other draws.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_layer(&self, page: i32, zoom: f32, x0: i32, y0: i32, w: u32, h: u32, cookie: Option<&Cookie>) -> Result<Option<Rendered>> {
+        check_zoom(zoom)?;
+        let live = self.live(page);
+        if live.is_empty() {
+            return Ok(None);
+        }
+        let (p, _b, load_ms) = self.load(page)?;
+        let t = Instant::now();
+        let pm = new_layer(&self.rgb, x0, y0, w, h)?;
+        draw::draw(draw::Source::Annots(&p, &live), &pm, &Matrix::new_scale(zoom, zoom), cookie)?;
+        let render_ms = ms_since(t);
+        let t = Instant::now();
+        let mut image = pixmap_to_rgba(&pm)?;
+        unpremultiply(&mut image.data);
+        Ok(Some(Rendered { image, timings: RenderTimings { load_ms, render_ms, convert_ms: ms_since(t) } }))
     }
 
     /// Fit-render the given pages in order (`page` indexes, 0-based), calling `visit` after each. The
@@ -563,6 +870,35 @@ fn new_region(rgb: &Colorspace, x0: i32, y0: i32, w: u32, h: u32) -> Result<Pixm
     let mut pm = Pixmap::new_with_rect(rgb, IRect { x0, y0, x1, y1 }, false)?;
     pm.clear_with(255)?;
     Ok(pm)
+}
+
+/// A transparent `w` x `h` RGB + alpha pixmap whose origin is (x0, y0) (the layer, TL.2). Same limits
+/// as [`new_region`]: at most 4096 x 4096 (64 MB), freed as soon as it is converted.
+fn new_layer(rgb: &Colorspace, x0: i32, y0: i32, w: u32, h: u32) -> Result<Pixmap> {
+    if w == 0 || h == 0 || w > MAX_REGION || h > MAX_REGION {
+        return Err(Error::Invalid("region size out of range"));
+    }
+    let x1 = x0.checked_add(w as i32).ok_or(Error::Invalid("region origin out of range"))?;
+    let y1 = y0.checked_add(h as i32).ok_or(Error::Invalid("region origin out of range"))?;
+    let mut pm = Pixmap::new_with_rect(rgb, IRect { x0, y0, x1, y1 }, true)?;
+    pm.clear()?;
+    Ok(pm)
+}
+
+/// MuPDF's premultiplied RGBA to straight alpha, in place (what the WebView's `ImageData` takes).
+fn unpremultiply(data: &mut [u8]) {
+    for p in data.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a == 0 {
+            p[0] = 0;
+            p[1] = 0;
+            p[2] = 0;
+        } else if a < 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
 }
 
 fn finish(pm: &Pixmap, load_ms: f64, render_ms: f64) -> Result<Rendered> {

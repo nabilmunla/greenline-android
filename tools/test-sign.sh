@@ -109,10 +109,10 @@ fi
 # ---- case 2: signer digest differs from the pin -> stop, no output file ---------------------
 H="$T/home2"; home_with_key "$H"
 run "$H" "$PIN_B" "$T/out2.apk"
-if [ $RC -ne 0 ] && [ ! -e "$T/out2.apk" ]; then
-    pass "2 other signer digest: stops, no output file"
+if [ $RC -ne 0 ] && [ ! -e "$T/out2.apk" ] && grep -qF "is not the released one" <<<"$OUT"; then
+    pass "2 other signer digest: stops, says not the released one, no output file"
 else
-    fail "2 other signer digest: rc $RC, output $( [ -e "$T/out2.apk" ] && echo written || echo absent)"
+    fail "2 other signer digest: rc $RC, output $( [ -e "$T/out2.apk" ] && echo written || echo absent): $OUT"
 fi
 
 # ---- case 3: matching digest -> OK, output file present ------------------------------------
@@ -143,5 +143,23 @@ else
     fail "5 no pin file: rc $RC, output $( [ -e "$T/out5.apk" ] && echo written || echo absent)"
 fi
 
+# ---- case 6: pin file that is not one 64-hex digest -> stop, no output file ------------------
+# (a test for existing behaviour: sign-apk.sh already stops on these)
+H="$T/home6"; home_with_key "$H"
+PIN_63=$(printf 'a%.0s' $(seq 63))
+BAD6=""
+for bad in xyz "$PIN_63"; do
+    printf '%s\n' "$bad" >"$T/tools/release-cert.sha256"
+    rm -f "$T/out6.apk"
+    run "$H" "$PIN_A" "$T/out6.apk"
+    if [ $RC -eq 0 ] || [ -e "$T/out6.apk" ] || ! grep -qF "does not hold one SHA-256 digest" <<<"$OUT"; then
+        BAD6="$BAD6 [${#bad} chars: rc $RC, output $( [ -e "$T/out6.apk" ] && echo written || echo absent): $OUT]"
+    fi
+done
+if [ -z "$BAD6" ]; then
+    pass "6 malformed pin (xyz, 63 hex): stops, no output file, says not one digest"
+else
+    fail "6 malformed pin:$BAD6"
+fi
 echo "test-sign: $NP pass, $NF fail"
 [ $NF -eq 0 ] && echo "test-sign: PASS" || { echo "test-sign: FAIL"; exit 1; }

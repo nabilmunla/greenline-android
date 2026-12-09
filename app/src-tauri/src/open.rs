@@ -85,6 +85,12 @@ pub(crate) async fn pick_and_open(app: &AppHandle, host: &Host) -> Result<Opened
 /// One open path for every source (task 2bf.10): get a detached fd from the glfile plugin, then the
 /// same probe, refusal and engine open for all of them.
 pub(crate) async fn open_source(app: &AppHandle, host: &Host, source: Source<'_>) -> Result<Opened, OpenFailure> {
+    // TL.21 (R3): a file opened while start-up recovery of a "save into" runs waits for it to end (at most
+    // 30 s: a stuck recovery must not keep every file shut; saves into an original stay refused meanwhile).
+    let gate = host.into_gate();
+    if gate.busy() {
+        let _ = tauri::async_runtime::spawn_blocking(move || gate.wait(std::time::Duration::from_secs(30))).await;
+    }
     let gl = app.glfile();
     let picked = match source {
         Source::Picker => gl.pick_pdf().await,
@@ -156,6 +162,25 @@ pub async fn open_picked(app: AppHandle, host: State<'_, Arc<Host>>) -> Result<O
 #[tauri::command]
 pub async fn open_incoming(app: AppHandle, host: State<'_, Arc<Host>>) -> Result<OpenInfo, OpenFailure> {
     open_source(&app, &host, Source::Incoming).await.map(|o| o.info)
+}
+
+/// TL.24: open the current document again from the fd the app already holds (after the engine's
+/// `Reload`), for every file: one sent by another app has no Recents id. The journal brings the unsaved
+/// steps back; the base for "Save into the original" is taken again when it opens (dispatcher, Opened).
+/// The page keeps the file's Recents id and origin: none are answered here.
+#[tauri::command]
+pub async fn reopen(host: State<'_, Arc<Host>>) -> Result<OpenInfo, OpenFailure> {
+    use std::os::fd::IntoRawFd;
+    let fd = host.dup_current().ok_or_else(|| OpenFailure::code(E_OPEN_FAILED))?;
+    let picked = tauri_plugin_glfile::Picked {
+        fd: fd.into_raw_fd(),
+        pick_to_fd_ms: 0.0,
+        authority: String::new(),
+        recent_id: None,
+        recent_new: false,
+        incoming: false,
+    };
+    open_fd(&host, picked).await.map(|o| o.info)
 }
 
 /// Reopen a recent file by its random id (`E_NO_PERMISSION` if the provider took the permission back).

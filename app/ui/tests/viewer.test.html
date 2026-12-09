@@ -16,6 +16,7 @@
 <div id="result">RUNNING</div>
 <ul id="log"></ul>
 <div id="stage"></div>
+<script src="fakes.js"></script>
 <script>
 // What this drives: the real viewer.js in an iframe of ../index.html (start.js left out) with a stub
 // window.__TAURI__ (open_picked, show_page, close_doc; the gl-image event), a stub fetch that returns
@@ -77,8 +78,11 @@
   }
 
   // The stub app + fake clock the iframe reads through window.parent.__V.
-  function makeStub(pages) {
-    const V = { t: 1000, q: [], n: 0, errors: [], shown: [], listeners: {}, invokes: [], drops: [], tileFetch: null };
+  // o (TL.12): { recent: the recent id the opens answer with, sizeMb, app: options of GLFakes.makeSaveApp }
+  function makeStub(pages, o) {
+    o = o || {};
+    const V = { t: 1000, q: [], n: 0, errors: [], shown: [], listeners: {}, invokes: [], drops: [], tileFetch: null, doc: 0, opens: [], holdOpen: null };
+    V.app = GLFakes.makeSaveApp(o.app);
     V.raf = (cb) => { V.q.push([++V.n, cb]); return V.n; };
     V.caf = (id) => { V.q = V.q.filter((e) => e[0] !== id); };
     V.now = () => V.t;
@@ -88,23 +92,36 @@
       V.invokes.push(cmd);
       switch (cmd) {
         case "open_picked":
-          return Promise.resolve({ doc: 1, pages: pages, open_ms: 5, size_mb: 1, seekable: true, kind: "pdf" });
-        case "show_page":
+        case "open_recent":
+        case "open_incoming":
+        case "reopen": { // TL.24: the app's reopen knows no Recents id and no Uri: it answers none, and never "incoming"
+          V.opens.push({ cmd: cmd, args: args });
+          if (cmd === "reopen" && o.reopenFail) return Promise.reject({ code: o.reopenFail });
+          const again = cmd === "reopen";
+          const answer = () => ({ doc: ++V.doc, pages: pages, open_ms: 5, size_mb: o.sizeMb === undefined ? 1 : o.sizeMb, seekable: true, kind: "pdf",
+            recent_id: again ? null : o.recent, incoming: cmd === "open_incoming" });
+          return V.holdOpen && (cmd === "open_recent" || again) ? V.holdOpen.then(answer) : Promise.resolve(answer());
+        }
+        case "show_page": {
           V.shown.push(args.page);
           if (V.engineDead) return Promise.resolve(false); // the host's answer when the engine thread is gone
+          const doc = V.doc;
           setTimeout(() => {
             const f = V.listeners["gl-image"];
-            if (f) f({ payload: { doc: 1, page: args.page, kind: "fit", id: args.page + 1, pt_w: 600, pt_h: 800 } });
+            if (f) f({ payload: { doc: doc, page: args.page, kind: "fit", id: args.page + 1, pt_w: 600, pt_h: 800 } });
           }, 0);
           return Promise.resolve(true);
+        }
         case "close_doc":
         case "cancel":
           return Promise.resolve(true);
         case "drop_sharp":
           V.drops.push(args.gen);
           return Promise.resolve(null);
-        default:
-          return Promise.reject(new Error("unknown command"));
+        default: {
+          const a = V.app.invoke(cmd, args);
+          return a !== undefined ? a : Promise.reject(new Error("unknown command"));
+        }
       }
     };
     V.tauri = {
@@ -137,9 +154,9 @@
   // pages, width, height }. Resolves with the helpers once page 1 is on screen.
   async function openViewer(o) {
     o = o || {};
-    const V = makeStub(o.pages || 3);
+    const V = makeStub(o.pages || 3, o);
     window.__V = V;
-    try { localStorage.removeItem("gl.prefs"); } catch (_) { /* ignore */ }
+    try { localStorage.removeItem("gl.prefs"); localStorage.removeItem("gl.unsaved"); } catch (_) { /* ignore */ }
     const iframe = document.createElement("iframe");
     iframe.style.cssText = "border:0;display:block;background:#888;width:" + (o.width || 360) + "px;height:" + (o.height || 740) + "px";
     stage.appendChild(iframe);
@@ -154,7 +171,9 @@
     for (let i = 0; i < 150 && !(w.GLViewer && w.GLPrefs); i++) await sleep(20);
     if (!(w.GLViewer && w.GLPrefs)) throw new Error("viewer.js did not load");
     if (o.dir) w.GLPrefs.set("pageDirection", o.dir);
+    if (o.saveChoice) w.GLPrefs.set("saveChoice", o.saveChoice); // TL.18: "ask" | "copy" | "into" (undefined: nothing stored)
     V.engineDead = !!o.engineDead;
+    if (o.backend) w.GLViewer.setToolBackend(o.backend); // the tool adapter is there before the file opens, as in the app
     const p = { V, iframe, win: w, doc: w.document };
     p.$ = (id) => w.document.getElementById(id);
     p.canvas = p.$("canvas");
@@ -183,6 +202,8 @@
       throw new Error("page " + pg + " never drawn (canvas shows " + c + ")");
     };
     p.page = () => w.GLViewer.current().page;
+    p.tm = () => w.GLViewer.tools;
+    p.snap = () => w.GLViewer.tools.snapshot();
 
     const ev = (type, x, y) => p.canvas.dispatchEvent(new w.PointerEvent(type, {
       pointerId: 1, pointerType: "touch", isPrimary: true, bubbles: true, cancelable: true, clientX: x, clientY: y,
@@ -200,8 +221,10 @@
     };
     p.tap = (x, y) => { p.down(x, y); V.t += 40; ev("pointerup", x, y); };
 
-    await w.GLViewer.open({ kind: "picker" }, 0);
-    if (!o.engineDead) await p.shows(0);
+    await w.GLViewer.open({ kind: o.incoming ? "incoming" : "picker" }, 0);
+    // (p.shows samples x = 90 px, which is beside a fitted page in a landscape frame: o.noShowWait waits a little instead.)
+    if (o.noShowWait) await sleep(80);
+    else if (!o.engineDead) await p.shows(0);
     return p;
   }
   async function withViewer(o, fn) {
@@ -741,6 +764,768 @@
       await sleep(30);
       ok(p.$("vmsg").hidden, "no message");
     }));
+
+    // ---------------------------------------------------------------- TL.12: save, share and restore
+    // Opened with a recent id ("r1"), a 100 MB file and, unless told otherwise, 2 unsaved steps the journal brought back.
+    // These TL.12 cases are about the copy path, so "Save a copy" is the remembered choice (TL.18 has its own cases below).
+    const MB = 1048576;
+    const SAVED = "Saved a marked copy in Downloads/Greenline. The original file is not changed.";
+    const COULD_NOT = "Could not save. Your markups are still here.";
+    const NO_SPACE = "Not enough free space to save. About 232 MB is needed."; // 2 x 100 MB + 32 MB
+    const TOO_LARGE = "This file is too large to save on this phone. Your markups are kept on the phone.";
+    const withSave = (o, fn) => withViewer(Object.assign({ recent: "r1", sizeMb: 100, saveChoice: "copy" }, o, { app: Object.assign({ restoredSteps: 2 }, o.app) }), async (p) => {
+      await sleep(40); // the restored steps are asked right after the open
+      await fn(p);
+    });
+    const msg = (p) => (p.$("vmsg").hidden ? "" : p.$("vmsg_t").textContent);
+    const marked = (p) => p.win.GLUnsaved.has("r1");
+
+    await test("TL.12: Save shows Saving… with the bytes so far, and the tools stay blocked until it ends", () => withSave({}, async (p) => {
+      ok(!p.$("v_save").hidden, "Save is in the top bar when markups came back from the journal");
+      eq(p.snap().ready, true, "tools ready before");
+      const hold = p.V.app.hold("save_copy");
+      p.$("v_save").click();
+      await sleep(40);
+      ok(!p.$("vsaving").hidden, "the Saving note shows");
+      ok(/^Saving/.test(p.$("vsaving_t").textContent), "it says Saving: " + p.$("vsaving_t").textContent);
+      p.V.listeners["gl-save-progress"]({ payload: { doc: 1, bytes: 5 * MB, elapsed_ms: 900 } });
+      ok(/5\.0 MB/.test(p.$("vsaving_t").textContent), "the bytes so far: " + p.$("vsaving_t").textContent);
+      p.V.listeners["gl-save-progress"]({ payload: { doc: 99, bytes: 50 * MB, elapsed_ms: 900 } });
+      ok(/5\.0 MB/.test(p.$("vsaving_t").textContent), "another document's progress is not shown");
+      eq(p.snap().ready, false, "tools are blocked");
+      eq(p.$("v_tool").disabled, true, "the pencil is off");
+      eq(p.tm().enter(), false, "tool mode cannot start");
+      eq(p.$("v_save").disabled, true, "a second Save is not possible");
+      hold.release();
+      await sleep(60);
+      ok(p.$("vsaving").hidden, "the Saving note is gone");
+      eq(p.snap().ready, true, "tools are back");
+      eq(p.$("v_tool").disabled, false, "the pencil is back");
+    }));
+
+    await test("TL.12: a copy save: begin, copy, publish (both journal tokens), done(ok=true); the fixed sentence, a Share button, the unsaved mark gone", () => withSave({}, async (p) => {
+      ok(marked(p), "unsaved before");
+      ok(p.$("v_tool").classList.contains("dirty"), "the pencil carries the dot before");
+      p.$("v_save").click();
+      await sleep(80);
+      eq(p.V.app.cmds().join(","), "restored,save_begin,save_copy,publish_copy,save_done");
+      const c = p.V.app.calls;
+      eq(JSON.stringify(c[3].args), '{"oldJournal":"11","newJournal":"12"}', "publish_copy args");
+      eq(JSON.stringify(c[4].args), '{"ok":true}', "save_done args");
+      eq(msg(p), SAVED);
+      eq(p.$("vmsg_act").hidden, false, "an action button");
+      eq(p.$("vmsg_act").textContent, "Share");
+      eq(p.$("vmsg_retry").hidden, true, "no Retry on success");
+      ok(!marked(p), "the unsaved mark is cleared");
+      ok(!p.$("v_tool").classList.contains("dirty"), "the dot is gone");
+      ok(p.$("v_save").hidden, "nothing left to save");
+      ok(!p.$("v_share").hidden, "a copy exists to share");
+      p.$("vmsg_act").click();
+      await sleep(40);
+      eq(p.V.app.count("share_copy"), 1, "the Share button shares");
+      eq(p.V.app.count("save_copy"), 1, "and does not save again");
+    }));
+
+    await test("TL.12: a failed publish sends done(ok=false), says the fixed sentence, keeps the mark, and Retry saves again", () => withSave({ app: { publishFail: (n) => (n === 0 ? "E_SAVE_VERIFY" : null) } }, async (p) => {
+      p.$("v_save").click();
+      await sleep(80);
+      eq(p.V.app.cmds().join(","), "restored,save_begin,save_copy,publish_copy,save_done");
+      eq(JSON.stringify(p.V.app.calls[4].args), '{"ok":false}', "save_done after a failed publish");
+      eq(msg(p), COULD_NOT);
+      ok(marked(p), "still marked unsaved");
+      ok(p.$("v_tool").classList.contains("dirty"), "the dot stays");
+      ok(!p.$("v_save").hidden, "Save stays");
+      eq(p.$("vmsg_retry").hidden, false, "Retry is offered");
+      p.$("vmsg_retry").click();
+      await sleep(80);
+      eq(p.V.app.count("save_copy"), 2, "saved again");
+      eq(JSON.stringify(p.V.app.calls[p.V.app.calls.length - 1].args), '{"ok":true}', "the second one finished");
+      eq(msg(p), SAVED);
+      ok(!marked(p), "mark cleared");
+    }));
+
+    const ROWS = [
+      ["save_begin NO_SPACE", { beginFail: "NO_SPACE" }, NO_SPACE, "save_begin"],
+      ["save_begin NO_DOCUMENT", { beginFail: "NO_DOCUMENT" }, COULD_NOT, "save_begin"],
+      ["save_begin E_SAVE_MARKER", { beginFail: "E_SAVE_MARKER" }, COULD_NOT, "save_begin"],
+      ["save_copy SaveFailed", { copyFail: "SaveFailed" }, COULD_NOT, "save_begin,save_copy"],
+      ["save_copy NoSpace", { copyFail: "NoSpace" }, NO_SPACE, "save_begin,save_copy"],
+      ["save_copy TooLarge", { copyFail: "TooLarge" }, TOO_LARGE, "save_begin,save_copy"],
+      ["save_copy InvalidRequest", { copyFail: "InvalidRequest" }, COULD_NOT, "save_begin,save_copy"],
+      ["save_copy E_ENGINE", { copyFail: "E_ENGINE" }, COULD_NOT, "save_begin,save_copy"],
+      ["publish_copy E_SAVE_PUBLISH", { publishFail: "E_SAVE_PUBLISH" }, COULD_NOT, "save_begin,save_copy,publish_copy,save_done"],
+      ["publish_copy E_SAVE_VERIFY", { publishFail: "E_SAVE_VERIFY" }, COULD_NOT, "save_begin,save_copy,publish_copy,save_done"],
+      ["publish_copy E_SAVE_MARKER", { publishFail: "E_SAVE_MARKER" }, COULD_NOT, "save_begin,save_copy,publish_copy,save_done"],
+      ["publish_copy NO_DOCUMENT", { publishFail: "NO_DOCUMENT" }, COULD_NOT, "save_begin,save_copy,publish_copy,save_done"],
+    ];
+    for (const [name, appOpts, sentence, cmds] of ROWS) {
+      await test("TL.12 failure row: " + name + " -> its fixed sentence, the unsaved mark stays, nothing is sent after a failed save_copy", () => withSave({ app: appOpts }, async (p) => {
+        p.$("v_save").click();
+        await sleep(80);
+        eq(p.V.app.cmds().slice(1).join(","), cmds, "the calls made");
+        eq(msg(p), sentence);
+        ok(p.$("vsaving").hidden, "the Saving note is gone");
+        ok(marked(p), "still marked unsaved");
+        ok(p.$("v_tool").classList.contains("dirty"), "the dot stays");
+        ok(!p.$("v_save").hidden, "Save stays in the bar");
+        eq(p.snap().ready, true, "tools are usable again");
+        if (/^save_copy/.test(name)) {
+          eq(p.V.app.count("save_done"), 0, "no save_done after a failed save_copy");
+          eq(p.V.app.count("publish_copy"), 0, "and no publish");
+        }
+        if (/^publish_copy/.test(name)) eq(JSON.stringify(p.V.app.calls[p.V.app.calls.length - 1].args), '{"ok":false}', "save_done(false) after a failed publish");
+      }));
+    }
+
+    await test("TL.12: Share with unsaved changes saves first (same flow), then shares; a failed save shares nothing", async () => {
+      await withSave({}, async (p) => {
+        p.$("v_share").click();
+        await sleep(100);
+        eq(p.V.app.cmds().slice(1).join(","), "save_begin,save_copy,publish_copy,save_done,share_copy");
+        ok(!marked(p), "saved on the way");
+        eq(msg(p), SAVED);
+      });
+      await withSave({ app: { copyFail: "SaveFailed" } }, async (p) => {
+        p.$("v_share").click();
+        await sleep(100);
+        eq(p.V.app.count("share_copy"), 0, "no share after a failed save");
+        eq(msg(p), COULD_NOT);
+        ok(marked(p));
+      });
+      await withSave({ app: { shareFail: "E_SHARE" } }, async (p) => {
+        p.$("v_share").click();
+        await sleep(100);
+        eq(p.V.app.count("share_copy"), 1);
+        eq(msg(p), "Could not share the copy.");
+        ok(!marked(p), "the save itself was good");
+      });
+    });
+
+    await test("TL.12: an edit marks the file unsaved for its Recents row (and the pencil dot); a good save clears it", () => withSave({ app: { restoredSteps: 0 } }, async (p) => {
+      ok(!marked(p) && p.$("v_save").hidden, "clean after the open");
+      const B = GLFakes.makeBackend();
+      p.win.GLViewer.setToolBackend(B);
+      ok(p.tm().enter(), "tool mode");
+      p.drag([60, 300], [300, 300]);
+      await sleep(80);
+      p.tm().done();
+      ok(marked(p), "marked after a stroke");
+      ok(p.$("v_tool").classList.contains("dirty"));
+      ok(!p.$("v_save").hidden && !p.$("v_share").hidden, "Save and Share show");
+      p.$("v_save").click();
+      await sleep(80);
+      ok(!marked(p), "cleared by the save");
+    }));
+
+    await test("TL.12: 'Unsaved markups restored' shows once when the file opens with steps from the journal", () => withSave({}, async (p) => {
+      eq(msg(p), "Unsaved markups restored");
+      eq(p.$("vmsg_retry").hidden, true, "no Retry");
+      ok(marked(p), "restored steps are unsaved");
+      p.$("vmsg_close").click();
+      p.V.listeners["gl-restored"]({ payload: { doc: 1, steps: 2 } }); // the same open, told again by the event
+      await sleep(20);
+      eq(msg(p), "", "not shown a second time");
+    }));
+
+    await test("TL.12: the gl-restored event alone also shows it once; another document's, or 0 steps, shows nothing", async () => {
+      await withSave({ app: { restoredSteps: 0 } }, async (p) => {
+        eq(msg(p), "", "nothing to restore");
+        ok(p.$("v_save").hidden);
+        p.V.listeners["gl-restored"]({ payload: { doc: 7, steps: 4 } });
+        p.V.listeners["gl-restored"]({ payload: { doc: 1, steps: 0 } });
+        await sleep(20);
+        eq(msg(p), "");
+        p.V.listeners["gl-restored"]({ payload: { doc: 1, steps: 4 } });
+        eq(msg(p), "Unsaved markups restored");
+        ok(!p.$("v_save").hidden && marked(p));
+        p.$("vmsg_close").click();
+        p.V.listeners["gl-restored"]({ payload: { doc: 1, steps: 4 } });
+        eq(msg(p), "", "once");
+      });
+    });
+
+    // The leave sheet: only for a file another app sent, and only with unsaved markups.
+    await test("TL.12: leaving a file sent by another app with unsaved markups asks 'Save a marked copy before leaving?' (Save / Not now)", async () => {
+      await withSave({ incoming: true }, async (p) => {
+        p.$("v_back").click();
+        ok(!p.$("viewer").hidden, "still in the viewer");
+        ok(!p.$("vleave").hidden, "the sheet shows");
+        eq(p.$("vleave_t").textContent, "Save a marked copy before leaving?");
+        eq(p.$("vleave_save").textContent, "Save");
+        eq(p.$("vleave_no").textContent, "Not now");
+        p.$("vleave_no").click();
+        await sleep(20);
+        ok(p.$("viewer").hidden, "Not now leaves");
+        ok(p.$("vleave").hidden, "the sheet is gone");
+        eq(p.V.app.count("save_copy"), 0, "nothing saved");
+        ok(marked(p), "the markups wait in the journal, still marked");
+      });
+      await withSave({ incoming: true }, async (p) => {
+        p.$("v_back").click();
+        p.$("vleave_save").click();
+        await sleep(100);
+        eq(p.V.app.cmds().slice(1).join(","), "save_begin,save_copy,publish_copy,save_done");
+        ok(p.$("viewer").hidden, "left after the save");
+        ok(!marked(p));
+      });
+      await withSave({ incoming: true, app: { copyFail: "SaveFailed" } }, async (p) => {
+        p.$("v_back").click();
+        p.$("vleave_save").click();
+        await sleep(100);
+        ok(!p.$("viewer").hidden, "a failed save keeps you here");
+        eq(msg(p), COULD_NOT);
+      });
+    });
+
+    await test("TL.12: no leave sheet for a file in Recents, nor for a sent file with nothing unsaved", async () => {
+      await withSave({}, async (p) => {
+        p.$("v_back").click();
+        ok(p.$("viewer").hidden && p.$("vleave").hidden, "left at once");
+      });
+      await withSave({ incoming: true, app: { restoredSteps: 0 } }, async (p) => {
+        p.$("v_back").click();
+        ok(p.$("viewer").hidden && p.$("vleave").hidden, "left at once");
+      });
+    });
+
+    await test("TL.12: Android Back asks the same for a sent file; a second Back closes the sheet and stays", () => withSave({ incoming: true }, async (p) => {
+      leave(p);
+      ok(!p.$("viewer").hidden && !p.$("vleave").hidden, "the sheet, not the start screen");
+      leave(p);
+      ok(!p.$("viewer").hidden && p.$("vleave").hidden, "Back closed the sheet");
+      leave(p);
+      ok(!p.$("vleave").hidden, "and the next Back asks again");
+      p.$("vleave_no").click();
+      await sleep(20);
+      ok(p.$("viewer").hidden, "Not now leaves");
+    }));
+
+    // gl-reload (TL.4b): the engine lost a markup during a save.
+    await test("TL.12: after gl-reload one open at the same page is requested, the sentence shows, and tools stay blocked until the open has ended", () => withSave({}, async (p) => {
+      p.$("v_next").click();
+      p.idle();
+      await p.shows(1);
+      let release;
+      p.V.holdOpen = new Promise((r) => { release = r; });
+      const shown0 = p.V.shown.length;
+      p.V.listeners["gl-reload"]({ payload: { doc: 1 } });
+      p.V.listeners["gl-reload"]({ payload: { doc: 1 } }); // told twice: still one open
+      p.V.listeners["gl-reload"]({ payload: { doc: 9 } }); // another document's: ignored
+      await sleep(30);
+      // (TL.24: the app's reopen, from the fd it holds, for every file: no Recents id needed)
+      const reopens = p.V.opens.filter((o) => o.cmd === "reopen");
+      eq(reopens.length, 1, "one open requested");
+      eq(p.V.opens.filter((o) => o.cmd === "open_recent").length, 0, "not through Recents");
+      eq(msg(p), COULD_NOT);
+      eq(p.snap().ready, false, "tools blocked while it opens");
+      eq(p.$("v_tool").disabled, true);
+      eq(p.tm().enter(), false);
+      release();
+      await sleep(60);
+      eq(p.V.shown.slice(shown0).join(","), "1", "the reopened file asks for the same page, once");
+      eq(p.page(), 1);
+      await p.shows(1);
+      eq(p.snap().ready, true, "tools are back once the sheet is in");
+      eq(p.V.opens.filter((o) => o.cmd === "reopen").length, 1, "still one open");
+      eq(msg(p), COULD_NOT, "the sentence stays (the restored note does not hide it)");
+    }));
+
+    await test("TL.12: gl-reload during a save waits for the save to end, then one open at the same page", () => withSave({ app: { copyFail: "SaveFailed" } }, async (p) => {
+      const hold = p.V.app.hold("save_copy");
+      p.$("v_save").click();
+      await sleep(30);
+      p.V.listeners["gl-reload"]({ payload: { doc: 1 } });
+      await sleep(30);
+      eq(p.V.opens.filter((o) => o.cmd === "reopen").length, 0, "not while the save runs");
+      eq(p.snap().ready, false);
+      hold.release();
+      await sleep(80);
+      eq(p.V.opens.filter((o) => o.cmd === "reopen").length, 1, "one open after it");
+      eq(msg(p), COULD_NOT);
+    }));
+
+    // ---------------------------------------------------------------- TL.18: the save choice (PLAN-TOOLS 3.3 step 0, 3.6)
+    const INTO_SAVED = "Saved into the original.";
+    const INTO_LINE = "Adds your markups to the end of the original file. The drawing itself is not rewritten.";
+    const OTHER_APP = "This file came from another app and cannot be saved into. Saved a marked copy instead.";
+    const REASONS = [
+      ["FROM_OTHER_APP", OTHER_APP],
+      ["GRANT_GONE", OTHER_APP],
+      ["READ_GRANT_ONLY", "Open this file once more with Open to allow saving into it. Saved a marked copy instead."],
+      ["STORAGE", "This file's storage does not allow saving into it. Saved a marked copy instead."],
+      ["CHANGED", "The original was changed by another app since you opened it. Saved a marked copy instead."],
+      ["DAMAGED", "This file is damaged and cannot be saved into. Saved a marked copy instead."],
+      ["UNCHANGED", "Could not save into the original. It is unchanged. Saved a marked copy instead."],
+    ];
+    // Not given by the plan (written for TL.18; listed in the hand-back):
+    // (TL.21, Engineer's decision on TL18-1: the note without "Your markups are still here."; the copy's sentence under it)
+    const PUT_BACK_FAILED = "Could not put the original back yet. The app will try again when it next starts.";
+    const INTO_ERROR = "Could not save into the original. Saved a marked copy instead.";
+    const COPY = "save_begin,save_copy,publish_copy,save_done";
+    // (TL.21, R2: after SAVED and save_done(ok) the clean end, save_end)
+    const INTO = "save_begin,save_copy,save_into,save_done,save_end";
+    const INTO_COPY = "save_begin,save_copy,save_into,publish_copy,save_done";
+    // Nothing stored unless o.saveChoice says so.
+    const withChoice = (o, fn) => withSave(Object.assign({ saveChoice: undefined }, o), fn);
+    const sheetUp = (p) => !p.$("vchoice").hidden && p.$("vchoice").getBoundingClientRect().height > 0;
+    const pref = (p) => p.win.GLPrefs.get("saveChoice");
+    const note = (p) => (p.$("vnote").hidden ? "" : p.$("vnote_t").textContent);
+    // the last save_done's arguments
+    const lastArgs = (p) => JSON.stringify(p.V.app.calls.filter((c) => c.cmd === "save_done").pop().args);
+    // A stroke with the pencil, so there is something to save again.
+    const edit = async (p) => {
+      if (!p.B) { p.B = GLFakes.makeBackend(); p.win.GLViewer.setToolBackend(p.B); }
+      ok(p.tm().enter(), "tool mode");
+      p.drag([60, 300], [300, 300]);
+      await sleep(80);
+      p.tm().done();
+      ok(!p.$("v_save").hidden, "Save shows after an edit");
+    };
+    // Save through the sheet: pick a choice, tick Remember when told, Save.
+    const saveVia = async (p, which, remember) => {
+      p.$("v_save").click();
+      await sleep(30);
+      ok(sheetUp(p), "the sheet shows");
+      p.$(which === "into" ? "vchoice_into" : "vchoice_copy").click();
+      if (remember) p.$("vchoice_remember").click();
+      p.$("vchoice_save").click();
+      await sleep(120);
+    };
+
+    await test("TL.18: with no stored choice Save opens the sheet: 'Save a copy' selected, 'Save into the original' with its line, 'Remember my choice' unticked; nothing saved yet", () => withChoice({}, async (p) => {
+      ok(p.$("vchoice").hidden, "no sheet before Save");
+      p.$("v_save").click();
+      await sleep(40);
+      ok(sheetUp(p), "the sheet shows");
+      eq(p.$("vchoice_copy_t").textContent, "Save a copy");
+      eq(p.$("vchoice_into_t").textContent, "Save into the original");
+      eq(p.$("vchoice_into_h").textContent, INTO_LINE);
+      eq(p.$("vchoice_copy").getAttribute("aria-checked"), "true", "Save a copy is selected");
+      eq(p.$("vchoice_into").getAttribute("aria-checked"), "false", "Save into the original is not");
+      eq(p.$("vchoice_remember").checked, false, "Remember my choice is unticked");
+      eq(p.$("vchoice_rem").textContent.trim(), "Remember my choice");
+      eq(p.$("vchoice_save").textContent, "Save");
+      eq(p.V.app.cmds().join(","), "restored", "nothing is saved while the sheet is up");
+      p.$("vchoice_into").click();
+      eq(p.$("vchoice_into").getAttribute("aria-checked"), "true", "a tap selects");
+      eq(p.$("vchoice_copy").getAttribute("aria-checked"), "false", "one choice at a time");
+    }));
+
+    await test("TL.18: the sheet's Save with 'Save a copy' saves a copy and never calls save_into; nothing is remembered, so the next Save asks again", () => withChoice({}, async (p) => {
+      await saveVia(p, "copy", false);
+      ok(p.$("vchoice").hidden, "the sheet is gone");
+      eq(p.V.app.cmds().slice(1).join(","), COPY);
+      eq(msg(p), SAVED);
+      eq(pref(p), "ask", "nothing stored");
+      await edit(p);
+      p.$("v_save").click();
+      await sleep(40);
+      ok(sheetUp(p), "asked again");
+      eq(p.V.app.count("save_into"), 0, "save_into never called");
+    }));
+
+    await test("TL.18: with no stored choice save_into is called only when 'Save into the original' was picked for that save", () => withChoice({}, async (p) => {
+      await saveVia(p, "into", false);
+      eq(p.V.app.cmds().slice(1).join(","), INTO, "save_into, and no copy published");
+      eq(lastArgs(p), '{"ok":true}', "save_done(ok=true) after SAVED");
+      eq(msg(p), INTO_SAVED);
+      ok(!marked(p), "the unsaved mark is cleared");
+      ok(p.$("v_save").hidden, "nothing left to save");
+      eq(pref(p), "ask", "nothing stored");
+      await edit(p);
+      p.$("v_save").click();
+      await sleep(40);
+      ok(sheetUp(p), "asked again");
+      eq(p.$("vchoice_copy").getAttribute("aria-checked"), "true", "with 'Save a copy' selected again");
+      eq(p.$("vchoice_remember").checked, false, "and Remember unticked again");
+      p.$("vchoice_save").click();
+      await sleep(120);
+      eq(p.V.app.count("save_into"), 1, "this save did not call save_into");
+      eq(p.V.app.count("publish_copy"), 1, "it saved a copy");
+      eq(msg(p), SAVED);
+    }));
+
+    await test("TL.18: Save with 'Remember my choice' ticked stores the choice and the next save shows no sheet (a copy, and into the original)", async () => {
+      await withChoice({}, async (p) => {
+        await saveVia(p, "copy", true);
+        eq(pref(p), "copy", "stored");
+        await edit(p);
+        p.$("v_save").click();
+        await sleep(120);
+        ok(p.$("vchoice").hidden, "no sheet");
+        eq(p.V.app.count("publish_copy"), 2, "a copy saved straight away");
+        eq(p.V.app.count("save_into"), 0);
+      });
+      await withChoice({}, async (p) => {
+        await saveVia(p, "into", true);
+        eq(pref(p), "into", "stored");
+        await edit(p);
+        p.$("v_save").click();
+        await sleep(120);
+        ok(p.$("vchoice").hidden, "no sheet");
+        eq(p.V.app.count("save_into"), 2, "saved into the original straight away");
+        eq(p.V.app.count("publish_copy"), 0);
+        eq(msg(p), INTO_SAVED);
+      });
+    });
+
+    await test("TL.18: 'Ask each time' set again (as the Settings row does) brings the sheet back", () => withChoice({ saveChoice: "copy" }, async (p) => {
+      p.$("v_save").click();
+      await sleep(120);
+      ok(p.$("vchoice").hidden, "remembered: no sheet");
+      eq(p.V.app.count("publish_copy"), 1);
+      eq(p.win.GLPrefs.set("saveChoice", "ask"), true);
+      await edit(p);
+      p.$("v_save").click();
+      await sleep(40);
+      ok(sheetUp(p), "the sheet is back");
+      eq(p.V.app.count("save_begin"), 1, "and nothing saved before the choice");
+    }));
+
+    await test("TL.18: a stored 'Ask each time' shows the sheet; Cancel and Back close it and save nothing", () => withChoice({ saveChoice: "ask" }, async (p) => {
+      p.$("v_save").click();
+      await sleep(30);
+      ok(sheetUp(p), "the sheet");
+      p.$("vchoice_cancel").click();
+      await sleep(40);
+      ok(p.$("vchoice").hidden, "Cancel closed it");
+      p.$("v_save").click();
+      await sleep(30);
+      ok(sheetUp(p), "asked again");
+      leave(p);
+      await sleep(40);
+      ok(p.$("vchoice").hidden, "Back closed it");
+      ok(!p.$("viewer").hidden, "and stayed in the viewer");
+      eq(p.V.app.cmds().join(","), "restored", "nothing saved");
+      ok(marked(p), "still unsaved");
+      ok(!p.$("v_save").hidden, "Save stays");
+    }));
+
+    for (const [code, sentence] of REASONS) {
+      await test("TL.18: save_into " + code + " (remembered 'Save into the original') ends with a copy from the same temp file, done(ok=true), and its exact sentence", () => withChoice({ saveChoice: "into", app: { into: code } }, async (p) => {
+        p.$("v_save").click();
+        await sleep(120);
+        ok(p.$("vchoice").hidden, "no sheet");
+        eq(p.V.app.cmds().slice(1).join(","), INTO_COPY);
+        const c = p.V.app.calls;
+        eq(JSON.stringify(c[4].args), '{"oldJournal":"11","newJournal":"12"}', "the copy is published with the same journal tokens");
+        eq(JSON.stringify(c[5].args), '{"ok":true}', "save_done(ok=true)");
+        eq(msg(p), sentence);
+        ok(p.$("vsaving").hidden, "the Saving note is gone");
+        ok(!marked(p), "saved: the unsaved mark is cleared");
+        ok(!p.$("v_share").hidden, "the copy can be shared");
+        eq(p.snap().ready, true, "tools are back");
+      }));
+    }
+
+    await test("TL.18: picked in the sheet (not remembered), a failed check also ends with a copy and its sentence", () => withChoice({ app: { into: "CHANGED" } }, async (p) => {
+      await saveVia(p, "into", false);
+      eq(p.V.app.cmds().slice(1).join(","), INTO_COPY);
+      eq(lastArgs(p), '{"ok":true}');
+      eq(msg(p), "The original was changed by another app since you opened it. Saved a marked copy instead.");
+    }));
+
+    await test("TL.18: a failed check whose copy then cannot be published: done(ok=false), 'Could not save…', the mark stays, and Retry saves a copy without save_into", () => withChoice({ saveChoice: "into", app: { into: "STORAGE", publishFail: (n) => (n === 0 ? "E_SAVE_PUBLISH" : null) } }, async (p) => {
+      p.$("v_save").click();
+      await sleep(120);
+      eq(p.V.app.cmds().slice(1).join(","), INTO_COPY);
+      eq(lastArgs(p), '{"ok":false}');
+      eq(msg(p), COULD_NOT);
+      ok(marked(p), "still unsaved");
+      p.$("vmsg_retry").click();
+      await sleep(120);
+      eq(p.V.app.cmds().slice(6).join(","), COPY, "the retry saves a copy");
+      eq(lastArgs(p), '{"ok":true}');
+      eq(msg(p), SAVED);
+      ok(!marked(p));
+    }));
+
+    await test("TL.18: PUT_BACK_FAILED: a copy is saved too, and the report shows and is not hidden (page change, later saves; no close button)", async () => {
+      await withChoice({ saveChoice: "into", app: { into: "PUT_BACK_FAILED" } }, async (p) => {
+        p.$("v_save").click();
+        await sleep(120);
+        eq(p.V.app.cmds().slice(1).join(","), INTO_COPY, "a copy is published too");
+        eq(lastArgs(p), '{"ok":true}');
+        eq(note(p), PUT_BACK_FAILED);
+        ok(p.$("vnote").getBoundingClientRect().height > 0, "on screen");
+        eq(p.$("vnote").querySelectorAll("button").length, 0, "nothing closes it");
+        ok(!marked(p), "the copy holds the markups");
+        p.$("v_next").click();
+        p.idle();
+        await p.shows(1);
+        eq(note(p), PUT_BACK_FAILED, "a page change leaves it up");
+        await edit(p);
+        p.$("v_save").click();
+        await sleep(120);
+        eq(p.V.app.count("save_into"), 1, "no second save into the original while the put-back waits");
+        eq(p.V.app.count("publish_copy"), 2, "a copy instead");
+        eq(note(p), PUT_BACK_FAILED, "still up after another save");
+        ok(p.$("vnote").getBoundingClientRect().height > 0, "still on screen");
+      });
+      await withChoice({ saveChoice: "into", app: { into: "PUT_BACK_FAILED", publishFail: "E_SAVE_PUBLISH" } }, async (p) => {
+        p.$("v_save").click();
+        await sleep(120);
+        eq(lastArgs(p), '{"ok":false}');
+        eq(note(p), PUT_BACK_FAILED, "the report shows when the copy fails as well");
+        eq(msg(p), COULD_NOT);
+        ok(marked(p), "still unsaved");
+      });
+    });
+
+    await test("TL.18: a save_into that fails outright (or answers an unknown code) still publishes a copy, done(ok=true), and says so", async () => {
+      for (const app of [{ intoFail: "E_ENGINE" }, { into: "SOMETHING_NEW" }]) {
+        await withChoice({ saveChoice: "into", app: app }, async (p) => {
+          p.$("v_save").click();
+          await sleep(120);
+          eq(p.V.app.cmds().slice(1).join(","), INTO_COPY, JSON.stringify(app));
+          eq(lastArgs(p), '{"ok":true}');
+          eq(msg(p), INTO_ERROR);
+          ok(!marked(p));
+        });
+      }
+    });
+
+    // ---------------------------------------------------------------- TL.21
+    await test("TL.21 (TL18-1): PUT_BACK_FAILED: the note that stays, and under it the copy's sentence with Share", async () => {
+      await withChoice({ saveChoice: "into", app: { into: "PUT_BACK_FAILED" } }, async (p) => {
+        p.$("v_save").click();
+        await sleep(120);
+        eq(note(p), PUT_BACK_FAILED, "the note");
+        eq(msg(p), INTO_ERROR, "the copy's sentence");
+        ok(p.$("vmsg_act") && !p.$("vmsg_act").hidden && p.$("vmsg_act").textContent === "Share", "with Share");
+      });
+    });
+
+    await test("TL.21 (R2): after SAVED and save_done(ok) the page asks for the clean end (save_end); not after a copy or a failure", async () => {
+      await withChoice({ saveChoice: "into" }, async (p) => {
+        p.$("v_save").click();
+        await sleep(120);
+        eq(p.V.app.cmds().slice(1).join(","), INTO);
+        eq(msg(p), INTO_SAVED);
+      });
+      for (const app of [{ into: "CHANGED" }, { into: "PUT_BACK_FAILED" }, { intoFail: "E_ENGINE" }]) {
+        await withChoice({ saveChoice: "into", app: app }, async (p) => {
+          p.$("v_save").click();
+          await sleep(120);
+          eq(p.V.app.count("save_end"), 0, JSON.stringify(app));
+        });
+      }
+      await withChoice({ saveChoice: "copy" }, async (p) => {
+        p.$("v_save").click();
+        await sleep(120);
+        eq(p.V.app.count("save_end"), 0, "a copy save ends with publish_copy");
+      });
+    });
+
+    await test("TL.21 (R3, TL18-1): WAITING, an unknown code or a rejected save_into: a copy and its sentence, and no more saves into an original in this run", async () => {
+      for (const app of [{ into: "WAITING" }, { into: "SOMETHING_NEW" }, { intoFail: "E_ENGINE" }]) {
+        await withChoice({ saveChoice: "into", app: app }, async (p) => {
+          p.$("v_save").click();
+          await sleep(120);
+          eq(p.V.app.cmds().slice(1).join(","), INTO_COPY, JSON.stringify(app));
+          eq(msg(p), INTO_ERROR);
+          await edit(p);
+          p.$("v_save").click();
+          await sleep(120);
+          eq(p.V.app.count("save_into"), 1, JSON.stringify(app) + ": no second save_into in this run");
+          eq(p.V.app.count("publish_copy"), 2, "a copy instead");
+        });
+      }
+      // a reason of 3.6 is about this file: the next save may try again
+      await withChoice({ saveChoice: "into", app: { into: (n) => (n === 0 ? "CHANGED" : "SAVED") } }, async (p) => {
+        p.$("v_save").click();
+        await sleep(120);
+        await edit(p);
+        p.$("v_save").click();
+        await sleep(120);
+        eq(p.V.app.count("save_into"), 2, "CHANGED does not stop the next try");
+      });
+    });
+
+    // ---------------------------------------------------------------- TL.24: reload without a Recents entry
+    await test("TL.24: gl-reload on a file with no Recents id: reopened at the same page, the journal's steps come back, an edit and a Save work again", () => withSave({ recent: null }, async (p) => {
+      p.$("v_next").click();
+      p.idle();
+      await p.shows(1);
+      const shown0 = p.V.shown.length;
+      p.V.app.setRestored(3);
+      p.V.listeners["gl-reload"]({ payload: { doc: 1 } });
+      await sleep(120);
+      eq(p.V.opens.filter((o) => o.cmd === "reopen").length, 1, "reopened");
+      eq(p.V.shown.slice(shown0).join(","), "1", "at the same page");
+      await p.shows(1);
+      ok(!p.$("v_save").hidden, "the journal's steps came back: Save shows");
+      eq(msg(p), COULD_NOT, "the save's sentence stays up");
+      eq(p.snap().ready, true, "tools are back");
+      await edit(p);
+      p.$("v_save").click();
+      await sleep(150);
+      eq(p.V.app.cmds().slice(-4).join(","), COPY, "Save works again");
+      eq(msg(p), SAVED);
+    }));
+
+    await test("TL.24: gl-reload on a file with a Recents id takes the same path and keeps the file's entry (its unsaved mark)", () => withSave({}, async (p) => {
+      p.V.app.setRestored(1);
+      p.V.listeners["gl-reload"]({ payload: { doc: 1 } });
+      await sleep(120);
+      eq(p.V.opens.map((o) => o.cmd).filter((c) => c !== "open_picked").join(","), "reopen", "reopen, not open_recent");
+      ok(p.win.GLUnsaved.has("r1"), "the steps that came back mark the same Recents entry");
+      await edit(p);
+      p.$("v_save").click();
+      await sleep(150);
+      eq(msg(p), SAVED);
+      ok(!marked(p), "and a good save clears it");
+    }));
+
+    await test("TL.24: a reopen that fails closes the viewer with the fixed sentence and leaves the journal as it is", () => withSave({ reopenFail: "E_OPEN_FAILED" }, async (p) => {
+      const said = [];
+      p.win.GLStart = Object.assign(p.win.GLStart || {}, { showMsg: (t) => said.push(t), checkIncoming() {} });
+      const cmds0 = p.V.app.cmds().length;
+      p.V.listeners["gl-reload"]({ payload: { doc: 1 } });
+      await sleep(120);
+      ok(p.$("viewer").hidden, "the viewer is closed");
+      eq(said.join("|"), COULD_NOT, "the start screen says the fixed sentence");
+      eq(p.V.app.cmds().slice(cmds0).join(","), "", "nothing touches the journal (no save_done, no journal_drop)");
+    }));
+
+    // ---------------------------------------------------------------- TL.14 part 3: faults found on the emulator
+    const redOnCanvas = (p) => {
+      p.idle();
+      const c = p.ctx.getImageData(0, 0, p.canvas.width, p.canvas.height).data;
+      let n = 0;
+      for (let i = 0; i < c.length; i += 4) if (c[i] > 190 && c[i + 1] < 90 && c[i + 2] < 90) n++;
+      return n;
+    };
+    const seedLine = (page) => ({ page, data: { kind: "Line", rect: [60, 80, 260, 80], points: [[60, 80], [260, 80]], ink: [], color: [0.86, 0.15, 0.15], fill: null, width: 5, opacity: 1,
+      arrow: false, arrow_start: false, cloud: false, text: "", font_size: 12, measure: null } });
+
+    await test("TL.14-F1: markups the journal brought back are DRAWN, on the first sheet and on the next one, with no new edit; a file with nothing restored asks for no layer", async () => {
+      const B = GLFakes.makeBackend();
+      B.seed([seedLine(0), seedLine(1)]);
+      await withViewer({ recent: "r1", backend: B, app: { restoredSteps: 2 } }, async (p) => {
+        await sleep(250);
+        ok(B.calls.layer.some((c) => c.page === 0), "the engine's layer is asked for");
+        ok(redOnCanvas(p) > 100, "the line is on the sheet: " + redOnCanvas(p) + " red pixels");
+        p.$("v_next").click();
+        p.idle();
+        await p.shows(1);
+        await sleep(250);
+        ok(B.calls.layer.some((c) => c.page === 1), "and for the next sheet");
+        ok(redOnCanvas(p) > 100, "drawn there too");
+      });
+      const C = GLFakes.makeBackend();
+      await withViewer({ recent: "r1", backend: C, app: { restoredSteps: 0 } }, async () => {
+        await sleep(250);
+        eq(C.calls.layer.length, 0, "nothing restored, nothing edited: no layer");
+      });
+    });
+
+    await test("TL.14-F2: after a copy was saved, later unsaved markups are marked on the COPY's row (their journal is the copy's), not on the original's; into the original: on the original's", async () => {
+      const has = (p, id) => p.win.GLUnsaved.has(id);
+      await withSave({}, async (p) => {
+        ok(has(p, "r1"), "before a save: the open file's row");
+        p.$("v_save").click();
+        await sleep(120);
+        eq(msg(p), SAVED);
+        ok(!has(p, "r1") && !has(p, "recent-copy"), "saved: no mark");
+        await edit(p);
+        ok(has(p, "recent-copy"), "a later edit marks the copy's row");
+        ok(!has(p, "r1"), "and not the original's, which opens clean");
+        p.$("v_save").click();
+        await sleep(120);
+        ok(!has(p, "r1") && !has(p, "recent-copy"), "saved again: no mark");
+      });
+      await withChoice({ saveChoice: "into" }, async (p) => {
+        p.$("v_save").click();
+        await sleep(120);
+        await edit(p);
+        ok(has(p, "r1") && !has(p, "recent-copy"), "after a save into the original the work is the original's");
+      });
+      await withSave({ app: { publishFail: "E_SAVE_PUBLISH" } }, async (p) => {
+        p.$("v_save").click();
+        await sleep(120);
+        ok(has(p, "r1"), "a copy that failed changes nothing: the journal is the original's again");
+      });
+      // a reload opens the original again (nothing comes back in it): the copy, whose journal has the work, keeps its mark
+      await withSave({}, async (p) => {
+        p.$("v_save").click();
+        await sleep(120);
+        await edit(p);
+        ok(has(p, "recent-copy"), "the copy's row is marked");
+        p.V.listeners["gl-reload"]({ payload: { doc: 1 } });
+        await sleep(150);
+        ok(has(p, "recent-copy"), "and stays marked after a reload of the original");
+        ok(!has(p, "r1"), "which came back clean");
+      });
+    });
+
+    await test("TL.14-F3: with the keyboard up (411 x 575 left of the screen) the whole length sheet and the whole text sheet are on screen, buttons too", async () => {
+      const fits = (p, ids) => {
+        const h = p.win.innerHeight, sheet = p.$("tsheet");
+        ok(sheet.scrollHeight <= sheet.clientHeight + 1, "nothing to scroll: " + sheet.scrollHeight + " in " + sheet.clientHeight);
+        for (const id of ids) {
+          const r = p.$(id).getBoundingClientRect();
+          ok(r.height > 0 && r.top >= 0 && r.bottom <= h, id + " is on screen: " + r.top + ".." + r.bottom + " of " + h);
+          ok(r.bottom <= p.$("tbar").getBoundingClientRect().top + 1, id + " is above the tool bar");
+        }
+      };
+      for (const tool of ["m-calibrate", "text", "note"]) {
+        await withViewer({ recent: "r1", width: 411, height: 575, backend: GLFakes.makeBackend(), noShowWait: true }, async (p) => {
+          ok(p.tm().enter(), "tool mode");
+          p.tm().setTool(tool);
+          await sleep(50);
+          p.tap(150, 280);
+          if (tool === "m-calibrate") { p.V.t += 500; p.tap(260, 280); }
+          await sleep(80);
+          ok(!p.$("tsheet").hidden, tool + ": its sheet is up");
+          fits(p, tool === "m-calibrate" ? ["t_cal", "t_cal_units", "t_cal_cancel", "t_cal_ok"] : ["t_text", "t_text_cancel", "t_text_ok"]);
+        });
+      }
+    });
+    await test("TL.18: Share with unsaved markups saves through the same choice first (the sheet; Cancel shares nothing), then shares a copy", async () => {
+      await withChoice({}, async (p) => {
+        p.$("v_share").click();
+        await sleep(40);
+        ok(sheetUp(p), "the sheet");
+        p.$("vchoice_save").click();
+        await sleep(160);
+        eq(p.V.app.cmds().slice(1).join(","), COPY + ",share_copy");
+      });
+      await withChoice({}, async (p) => {
+        p.$("v_share").click();
+        await sleep(40);
+        p.$("vchoice_cancel").click();
+        await sleep(60);
+        eq(p.V.app.cmds().join(","), "restored", "nothing saved or shared");
+      });
+      await withChoice({ saveChoice: "into" }, async (p) => {
+        p.$("v_share").click();
+        await sleep(250);
+        eq(p.V.app.cmds().slice(1).join(","), INTO + "," + COPY + ",share_copy", "saved into the original, then a marked copy made to share");
+      });
+    });
+
+    for (const [w, h] of [[360, 800], [412, 915], [915, 412]]) {
+      await test("TL.18: the sheet at " + w + " x " + h + ": the choices, the tick row and the buttons are at least 48 px, nothing off-screen", () => withChoice({ width: w, height: h, noShowWait: w > h }, async (p) => {
+        p.$("v_save").click();
+        await sleep(40);
+        ok(sheetUp(p), "the sheet");
+        for (const id of ["vchoice_copy", "vchoice_into", "vchoice_rem", "vchoice_cancel", "vchoice_save"]) {
+          const r = p.$(id).getBoundingClientRect();
+          ok(r.height >= 48 && r.width >= 48, id + " is " + r.width + " x " + r.height);
+        }
+        const s = p.$("vchoice");
+        for (const el of [s].concat(Array.from(s.querySelectorAll("*")))) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          ok(r.left >= -0.5 && r.top >= -0.5 && r.right <= w + 0.5 && r.bottom <= h + 0.5,
+            (el.id || el.tagName) + " spans " + r.left + ".." + r.right + " x " + r.top + ".." + r.bottom);
+        }
+        ok(s.scrollHeight <= s.clientHeight + 1, "nothing scrolled out of the sheet: " + s.scrollHeight + " > " + s.clientHeight);
+        const de = p.doc.documentElement;
+        ok(de.scrollWidth <= de.clientWidth, "no sideways scroll");
+      }));
+    }
   }
 
   run().then(() => {

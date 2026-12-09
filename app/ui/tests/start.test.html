@@ -51,6 +51,8 @@
     try {
       localStorage.removeItem("gl.defaultCard.dismissed");
       localStorage.removeItem("gl.prefs");
+      localStorage.removeItem("gl.unsaved");
+      if (o && o.unsaved) localStorage.setItem("gl.unsaved", JSON.stringify(o.unsaved)); // recent ids the viewer marked as having unsaved markups
       if (o && o.prefRaw) localStorage.setItem("gl.prefs", o.prefRaw);
       const lc = !o || o.lastCheck === undefined ? Date.now() : o.lastCheck;
       if (lc === null) localStorage.removeItem("gl.update.lastCheck");
@@ -197,6 +199,17 @@
       eq(f(new Date(2026, 10, 24, 23, 59).getTime(), now), "Yesterday");
       eq(f(new Date(2026, 10, 12, 9, 0).getTime(), now), "12 Nov");
       eq(f(new Date(2025, 10, 12, 9, 0).getTime(), now), "12 Nov 2025");
+    }));
+
+    await test("formatDate: missing or zero time gives no date (no 1 Jan 1970), row meta has no stray separator", () => withPage({ recents: [
+      { id: "z1", name: "Sample drawing 01.pdf", pages: 3, last_page: 1, opened: 0, thumb: null },
+      { id: "z2", name: "Sample drawing 02.pdf", pages: 3, last_page: 0, thumb: null },
+    ] }, async (p) => {
+      const f = p.win.GLStart.formatDate;
+      const now = new Date(2026, 10, 25, 18, 0).getTime();
+      for (const v of [undefined, null, 0, -1, NaN, "x"]) eq(f(v, now), "", "formatDate(" + String(v) + ")");
+      const m = p.qa("#rlist .meta").map((e) => e.textContent);
+      eq(m.join("|"), "Page 2 of 3|Page 1 of 3");
     }));
 
     await test("remove: menu item calls remove_recent and the row disappears", () => withPage({ recents: R(4) }, async (p) => {
@@ -962,7 +975,115 @@
         ok(r.left >= -0.5 && r.right <= 360.5, el.tagName + "#" + el.id + " spans " + r.left + ".." + r.right);
       }
     }));
-  }
+
+    // ---------------------------------------------------------------- TL.12: save recovery and unsaved markups
+    const DID_NOT_FINISH = "The last save did not finish. Your markups are still here.";
+
+    await test("TL.12: start-up asks save_recover first, before the list or any open, and shows its sentence once", () => withPage({ recents: R(2), recover: "LAST_SAVE_DID_NOT_FINISH" }, async (p) => {
+      const seq = p.fake.calls.seq;
+      eq(seq[0], "save_into_recover", "the first call (TL.18: the save into the original is put right first)");
+      eq(seq[1], "save_recover", "then the copy save's recovery");
+      ok(seq.indexOf("list_recents") > 0, "the list comes after");
+      ok(seq.indexOf("open:incoming") > 0, "and so does the incoming check");
+      eq(p.cmds("save_recover").length, 1, "asked once");
+      ok(!p.$("smsg").hidden, "the sentence is up");
+      eq(p.$("smsg_t").textContent, DID_NOT_FINISH);
+      await p.click(p.$("smsg_ok"));
+      ok(p.$("smsg").hidden, "dismissed");
+      await p.win.GLStart.refresh();
+      ok(p.$("smsg").hidden, "not shown again");
+      eq(p.cmds("save_recover").length, 1, "and not asked again");
+    }));
+
+    await test("TL.12: a save_recover that never answers does not leave the start screen empty (the list comes after 8 s; the sentence still shows if it arrives)", () => withPage({ recents: R(2), recover: "LAST_SAVE_DID_NOT_FINISH", recoverHold: true }, async (p) => {
+      eq(p.rows().length, 2, "the list is there");
+      ok(p.$("smsg").hidden, "no sentence yet");
+      p.fake.st.finishRecover();
+      await sleep(40);
+      eq(p.$("smsg_t").textContent, DID_NOT_FINISH);
+    }));
+
+    await test("TL.12: save_recover answering null, an unknown code, or an error shows nothing, and start-up goes on", async () => {
+      for (const o of [{ recover: null }, { recover: "SOMETHING_NEW" }, { recoverReject: { code: "E_ENGINE" } }]) {
+        await withPage(Object.assign({ recents: R(2) }, o), async (p) => {
+          await sleep(40);
+          ok(p.$("smsg").hidden, "no message for " + JSON.stringify(o));
+          eq(p.rows().length, 2, "the list still loads");
+        });
+      }
+    });
+
+    // TL.18: recovery of a "Save into the original" (save_into_recover), before save_recover and before any file is opened.
+    const PUT_BACK = "The last save did not finish. The original is unchanged. Your markups are still here.";
+    const LEFT_ALONE = "A save into a file could not be checked. The file was left as it is."; // not given by the plan
+    const RETRY = "The last save did not finish. The app will try again at the next start."; // not given by the plan
+    for (const [code, sentence] of [["PUT_BACK", PUT_BACK], ["LEFT_ALONE", LEFT_ALONE], ["RETRY", RETRY]]) {
+      await test("TL.18: start-up asks save_into_recover first, then save_recover, before the list or any open; " + code + " shows its sentence", () => withPage({ recents: R(2), intoRecover: code }, async (p) => {
+        const seq = p.fake.calls.seq;
+        eq(seq[0], "save_into_recover", "the first call");
+        eq(seq[1], "save_recover", "then save_recover");
+        ok(seq.indexOf("list_recents") > 1, "the list comes after");
+        ok(seq.indexOf("open:incoming") > 1, "and so does the incoming check");
+        eq(p.cmds("save_into_recover").length, 1, "asked once");
+        ok(!p.$("smsg").hidden, "the sentence is up");
+        eq(p.$("smsg_t").textContent, sentence);
+        eq(p.rows().length, 2, "the list still loads");
+        await p.win.GLStart.refresh();
+        eq(p.$("smsg_t").textContent, sentence, "a refresh does not replace it");
+        eq(p.cmds("save_into_recover").length, 1, "and does not ask again");
+      }));
+    }
+
+    await test("TL.18: save_into_recover NOTHING, an unknown code or an error shows nothing of its own; save_recover's sentence still shows", async () => {
+      // (TL.21: RETRY_QUIET is a RETRY already said at an earlier start: nothing shows)
+      for (const o of [{ intoRecover: "NOTHING" }, { intoRecover: "RETRY_QUIET" }, { intoRecover: "SOMETHING_NEW" }, { intoRecoverReject: { code: "E_ENGINE" } }]) {
+        await withPage(Object.assign({ recents: R(2) }, o), async (p) => {
+          await sleep(40);
+          eq(p.fake.calls.seq.slice(0, 2).join(","), "save_into_recover,save_recover", JSON.stringify(o));
+          ok(p.$("smsg").hidden, "no message for " + JSON.stringify(o));
+          eq(p.rows().length, 2, "the list still loads");
+        });
+        await withPage(Object.assign({ recents: R(2), recover: "LAST_SAVE_DID_NOT_FINISH" }, o), async (p) => {
+          await sleep(40);
+          eq(p.$("smsg_t").textContent, DID_NOT_FINISH, "save_recover's own sentence with " + JSON.stringify(o));
+        });
+      }
+    });
+
+    await test("TL.18: both recoveries report: PUT_BACK already says the markups are still here (one sentence); RETRY and LEFT_ALONE keep save_recover's sentence after theirs", async () => {
+      await withPage({ recents: R(2), intoRecover: "PUT_BACK", recover: "LAST_SAVE_DID_NOT_FINISH" }, async (p) => {
+        await sleep(40);
+        eq(p.$("smsg_t").textContent, PUT_BACK);
+      });
+      await withPage({ recents: R(2), intoRecover: "RETRY", recover: "LAST_SAVE_DID_NOT_FINISH" }, async (p) => {
+        await sleep(40);
+        eq(p.$("smsg_t").textContent, RETRY + " Your markups are still here.", "said once: the last save did not finish");
+      });
+      for (const [code, sentence] of [["LEFT_ALONE", LEFT_ALONE]]) {
+        await withPage({ recents: R(2), intoRecover: code, recover: "LAST_SAVE_DID_NOT_FINISH" }, async (p) => {
+          await sleep(40);
+          eq(p.$("smsg_t").textContent, sentence + " " + DID_NOT_FINISH, code);
+        });
+      }
+    });
+
+    await test("TL.12: a Recents row says 'Unsaved markups' for the files the viewer marked, and only those", () => withPage({ recents: R(3), unsaved: ["id2"] }, async (p) => {
+      const rows = p.rows();
+      eq(rows.length, 3);
+      const mark = (r) => Array.from(r.querySelectorAll(".unsaved")).map((e) => e.textContent).join("|");
+      eq(mark(rows[0]), "");
+      eq(mark(rows[1]), "Unsaved markups");
+      eq(mark(rows[2]), "");
+      ok(p.visible(rows[1].querySelector(".unsaved")), "visible");
+      ok(p.rect(rows[1]).height >= 72, "row still at least 72 px tall");
+    }));
+
+    await test("TL.12: a missing or damaged unsaved list marks nothing", async () => {
+      await withPage({ recents: R(2) }, async (p) => { eq(p.qa("#rlist .unsaved").length, 0); });
+      try { localStorage.setItem("gl.unsaved", "{not json"); } catch (_) { /* ignore */ }
+      const p = await F.load({ recents: R(2), host: stage });
+      try { p.$ = (id) => p.doc.getElementById(id); eq(p.doc.querySelectorAll("#rlist .unsaved").length, 0); } finally { p.iframe.remove(); }
+    });  }
 
   run().then(() => {
     document.getElementById("result").textContent = failures === 0 ? "ALL PASS" : "FAIL " + failures;

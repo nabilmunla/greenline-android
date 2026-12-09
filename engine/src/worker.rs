@@ -42,7 +42,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::api::{ErrorCode, Event, MemReason, Request, Stage, PROGRESS_EVERY_MS};
+use crate::api::{EditStep, ErrorCode, Event, MemReason, Request, Stage, PROGRESS_EVERY_MS};
+use crate::edit::Editor;
+use crate::journal::{Fingerprint, Journal, Record};
+use std::path::Path;
 use crate::guard::{self, GuardConfig, GUARD_EVERY_MS};
 use crate::view::{lowres_width, Image};
 use crate::{mem, Bounds, Cookie, DisplayList, Doc, TILE_SIZE};
@@ -206,6 +209,8 @@ struct Step {
     next: Option<Instant>,
     /// Memory guard for a display-list read; None for renders.
     guard: Option<ReadGuard>,
+    /// A save being written to this file (TL.4): ticks are `SaveProgress` with its length.
+    save: Option<std::path::PathBuf>,
 }
 
 struct ReadGuard {
@@ -402,6 +407,10 @@ impl Engine {
                 trim_seen,
                 hard_seen,
                 direct: None,
+                editor: None,
+                journal: None,
+                awaiting_done: None,
+                broken: false,
                 doc: None,
                 list: None,
             }
@@ -500,12 +509,14 @@ fn progress_loop(shared: &Shared, tx: &Sender<Event>) {
         if let Some(next) = s.next.filter(|n| now >= *n) {
             // Sent while holding the lock: once the engine has cleared the step (under the same lock),
             // no Progress for it can follow the engine's own events.
-            let _ = tx.send(Event::Progress {
-                page: s.page,
-                stage: s.stage,
-                ops: shared.cookie.progress(),
-                elapsed_ms: ms_since(s.t0),
-            });
+            let ev = match &s.save {
+                Some(p) => Event::SaveProgress {
+                    bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                    elapsed_ms: ms_since(s.t0),
+                },
+                None => Event::Progress { page: s.page, stage: s.stage, ops: shared.cookie.progress(), elapsed_ms: ms_since(s.t0) },
+            };
+            let _ = tx.send(ev);
             let mut n = next + every;
             if n <= now {
                 n = now + every;
@@ -594,6 +605,14 @@ struct Worker {
     /// The page in direct mode (its list read was abandoned by the guard): drawn without a list until
     /// another page is shown.
     direct: Option<i32>,
+    /// The open document's edit log (TL.1); None when no PDF is open.
+    editor: Option<Editor>,
+    /// The open document's journal of unsaved work (TL.3); None without a journal folder.
+    journal: Option<Journal>,
+    /// A save answered `Saved` and waits for `SaveDone` (TL4-2): edits are refused meanwhile.
+    awaiting_done: Option<PendingDone>,
+    /// A save found a session markup lost (TL.4b): nothing more until the document is opened again.
+    broken: bool,
     // Field order matters for drop order: the list before the document.
     list: Option<PageList>,
     doc: Option<Doc>,
@@ -613,6 +632,14 @@ impl Drop for Worker {
     }
 }
 
+/// The error code of a failed edit: a MuPDF throw is `EditFailed` (the step was taken back).
+fn edit_code(e: &crate::Error) -> ErrorCode {
+    match e {
+        crate::Error::Invalid("E_NOT_EDITABLE") => ErrorCode::NotEditable,
+        other => code_of(other, ErrorCode::EditFailed),
+    }
+}
+
 fn code_of(e: &crate::Error, mupdf: ErrorCode) -> ErrorCode {
     match e {
         crate::Error::PageOutOfRange { .. } => ErrorCode::PageOutOfRange,
@@ -626,9 +653,13 @@ impl Worker {
         while let Some(req) = self.next() {
             match req {
                 Request::Shutdown => break,
-                Request::Open { path } => self.open(&path),
+                Request::Open { path, journal } => self.open(&path, journal.as_deref()),
                 Request::Close => {
                     self.drop_list();
+                    self.journal = None;
+                    self.awaiting_done = None;
+                    self.broken = false;
+                    self.editor = None;
                     self.doc = None;
                     self.direct = None;
                     self.latest_gen = 0;
@@ -646,6 +677,16 @@ impl Worker {
                     let had_list = self.drop_list();
                     self.emit(Event::Dropped { had_list });
                 }
+                Request::Annots { page } => self.annots(page),
+                Request::AnnotIndex { run } => self.annot_index(run),
+                Request::Save { path } => self.save(&path),
+                Request::SaveDone { ok } => self.save_done(ok),
+                Request::Scales => self.scales(),
+                Request::PageInfo { page } => self.page_info(page),
+                Request::Layer { id, page, zoom, x0, y0, w, h, gen, rev } => self.layer(id, page, zoom, x0, y0, w, h, gen, rev),
+                Request::Edit { seq, step } => self.edit(seq, Some(step), false),
+                Request::Undo => self.edit(0, None, true),
+                Request::Redo => self.edit(0, None, false),
             }
             self.note_store();
         }
@@ -655,6 +696,14 @@ impl Worker {
     /// emptied) and never returned.
     fn next(&mut self) -> Option<Request> {
         loop {
+            // TL.2 queue order: an edit or layer request waiting behind tiles and regions only is served
+            // first (a page read in flight has already finished by the time this runs).
+            self.drain();
+            if let Some(i) = self.pending.iter().position(|r| !matches!(r, Request::Tile { .. } | Request::Region { .. })) {
+                if i > 0 && jumps_tiles(&self.pending[i]) {
+                    return self.pending.remove(i);
+                }
+            }
             if let Some(r) = self.pending.pop_front() {
                 return Some(r);
             }
@@ -750,7 +799,7 @@ impl Worker {
 
     /// Start Progress ticks for a render step.
     fn watch_start(&self, page: i32, stage: Stage, t0: Instant) {
-        self.set_step(Step { page, stage, t0, next: Some(Self::first_tick()), guard: None });
+        self.set_step(Step { page, stage, t0, next: Some(Self::first_tick()), guard: None, save: None });
     }
 
     /// Start the memory guard (and, with `ticks`, Progress ticks) for a display-list read.
@@ -760,7 +809,7 @@ impl Worker {
             next: Instant::now() + Duration::from_millis(GUARD_EVERY_MS),
             hard_seen: self.hard_seen,
         };
-        self.set_step(Step { page, stage: Stage::Read, t0, next: ticks.then(Self::first_tick), guard: Some(rg) });
+        self.set_step(Step { page, stage: Stage::Read, t0, next: ticks.then(Self::first_tick), guard: Some(rg), save: None });
     }
 
     fn first_tick() -> Instant {
@@ -865,8 +914,12 @@ impl Worker {
         self.emit(Event::DirectMode { page, reason, rss_mb: mem::rss_mb() });
     }
 
-    fn open(&mut self, path: &str) {
+    fn open(&mut self, path: &str, journal: Option<&str>) {
         self.drop_list();
+        self.journal = None;
+        self.awaiting_done = None;
+        self.broken = false;
+        self.editor = None;
         self.doc = None;
         self.direct = None;
         self.latest_gen = 0;
@@ -875,10 +928,254 @@ impl Worker {
         match Doc::open(path) {
             Ok(d) => {
                 let (pages, open_ms) = (d.page_count(), d.open_ms());
+                self.editor = Editor::new(&d).ok();
                 self.doc = Some(d);
                 self.emit(Event::Opened { pages, open_ms });
+                if let Some(dir) = journal {
+                    self.restore(path, Path::new(dir));
+                }
             }
             Err(_) => self.error(ErrorCode::OpenFailed, None),
+        }
+    }
+
+    /// `Annots{page}`: the page's annotations as plain data (no page read, no list change).
+    fn annots(&mut self, page: i32) {
+        if let Err(c) = self.check_page(page) {
+            return self.error(c, None);
+        }
+        let (Some(doc), Some(ed)) = (self.doc.as_ref(), self.editor.as_ref()) else {
+            return self.error(ErrorCode::NotEditable, None);
+        };
+        match ed.annots(doc, page) {
+            Ok(items) => self.emit(Event::Annots { page, items }),
+            Err(e) => self.error(edit_code(&e), None),
+        }
+    }
+
+    /// `AnnotIndex{run}` (TL.11): every page's annotations as `AnnotIndexPage` events (pages without any
+    /// are skipped), then `AnnotIndexDone`. Reads only each page's `/Annots`: no page content, no list
+    /// change. Stops silently, with no `Done`, as soon as a cancel is pending, a newer `AnnotIndex` is
+    /// queued, or the document is about to be replaced: checked before every page.
+    fn annot_index(&mut self, run: u64) {
+        if self.doc.is_none() {
+            return self.error(ErrorCode::NoDocument, None);
+        }
+        let pages = self.doc.as_ref().map_or(0, |d| d.page_count());
+        let mut failed = 0;
+        for page in 0..pages {
+            if self.index_stopped() {
+                return;
+            }
+            let (Some(doc), Some(ed)) = (self.doc.as_ref(), self.editor.as_ref()) else {
+                return self.error(ErrorCode::NotEditable, None);
+            };
+            match ed.index_page(doc, page) {
+                Ok(items) if items.is_empty() => {}
+                Ok(items) => self.emit(Event::AnnotIndexPage { run, page, items }),
+                Err(_) => failed += 1,
+            }
+        }
+        if !self.index_stopped() {
+            self.emit(Event::AnnotIndexDone { run, pages, failed });
+        }
+    }
+
+    /// An index run in progress must stop: a cancel was issued, or a newer index or a replacement of the
+    /// document is queued (the later `Cancelled` / `Opened` answers; the run says nothing more).
+    fn index_stopped(&mut self) -> bool {
+        self.drain();
+        self.cancel_pending() || self.pending.iter().any(|r| matches!(r, Request::AnnotIndex { .. } | Request::Open { .. } | Request::Close))
+    }
+
+    /// `Edit` (`step` Some), `Undo` (`undo`) or `Redo`. Touches only the document's annotations: the
+    /// display list and the tiles stay as they are.
+    fn edit(&mut self, seq: u64, step: Option<EditStep>, undo: bool) {
+        // TL4-2: no edit between `Saved` and `SaveDone` (the save is modal); none after a lost markup
+        // until the document is opened again (TL.4b `Reload`).
+        if self.awaiting_done.is_some() || self.broken {
+            return self.error(ErrorCode::InvalidRequest, None);
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            return self.error(ErrorCode::NoDocument, None);
+        };
+        let Some(ed) = self.editor.as_mut() else {
+            return self.error(ErrorCode::NotEditable, None);
+        };
+        let res = match step {
+            Some(s) => ed.apply(doc, s),
+            None if undo => ed.undo(doc),
+            None => ed.redo(doc),
+        };
+        match res {
+            Ok(o) => {
+                // TL.3: the step is on storage before it is reported. A journal that cannot be written
+                // any more is closed (the edits go on; they are only not kept if the app dies).
+                let rec = ed.take_record();
+                if let (Some(j), Some(r)) = (self.journal.as_mut(), rec) {
+                    if j.append(&r).is_err() {
+                        self.journal = None;
+                    }
+                }
+                // An annotation that was in the file is live now: the list of its page still has it, so
+                // that list goes (read again, without it, at the next tile: once per such page).
+                if self.list.as_ref().is_some_and(|l| o.relist.contains(&l.page)) {
+                    self.drop_list();
+                }
+                self.emit(Event::Edited { seq, page: o.page, rev: o.rev, relist: !o.relist.is_empty() })
+            }
+            Err(e) => self.error(edit_code(&e), None),
+        }
+    }
+
+    /// `Scales`: the document's `/GCCData` string as stored (TL.5).
+    fn scales(&mut self) {
+        let Some(doc) = self.doc.as_ref() else { return self.error(ErrorCode::NoDocument, None) };
+        let json = doc.pdf().and_then(|p| crate::edit::gcc_data(p).ok()).flatten();
+        self.emit(Event::Scales { json });
+    }
+
+    /// `PageInfo{page}` (TL.22): the page's turn for measuring, from the page object and its page-tree
+    /// parents only (no page content, no display list).
+    fn page_info(&mut self, page: i32) {
+        if let Err(c) = self.check_page(page) {
+            return self.error(c, None);
+        }
+        let Some(doc) = self.doc.as_ref() else { return self.error(ErrorCode::NoDocument, None) };
+        // (not a PDF: no /Rotate to read; MuPDF shows it unturned)
+        match doc.pdf().map(|p| crate::edit::page_rotate(p, page)).unwrap_or(Ok(0)) {
+            Ok(rotate) => self.emit(Event::PageInfo { page, rotate }),
+            // (InvalidRequest, not ReadFailed: the app routes ReadFailed to the page, not to the call)
+            Err(_) => self.error(ErrorCode::InvalidRequest, None),
+        }
+    }
+
+    /// `Save{path}` (TL.4, PLAN-TOOLS 2.3 and 3.3 steps 2-3). In order: the memory check (release the
+    /// list and the store if RSS + save need is over the soft limit; still over: `TooLarge`), the space
+    /// check, the write (snapshot save, or in full for a repaired file) with `SaveProgress` from the
+    /// progress thread (it only reads the file's length), a trim, the check-open of the written file.
+    /// Any failure removes the file. On success the edit log is marked saved and the journal re-keyed
+    /// to the saved bytes (the old journal stays until the app has finished the save).
+    fn save(&mut self, path: &str) {
+        if self.awaiting_done.is_some() || self.broken {
+            return self.error(ErrorCode::InvalidRequest, None);
+        }
+        let Some(doc) = self.doc.as_ref() else { return self.error(ErrorCode::NoDocument, None) };
+        if doc.pdf().is_none() {
+            return self.error(ErrorCode::NotEditable, None);
+        }
+        let need = guard::save_need_mb(doc.object_count());
+        let orig = doc.file_size();
+        let soft = self.shared.limits.soft_limit_mb;
+        if soft > 0.0 && mem::rss_mb() + need > soft {
+            self.release_for(MemReason::SoftLimit);
+            if mem::rss_mb() + need > soft {
+                return self.error(ErrorCode::TooLarge, None);
+            }
+        }
+        let target = Path::new(path);
+        match free_bytes(target.parent().unwrap_or(Path::new("."))) {
+            None => return self.error(ErrorCode::SaveFailed, None),
+            Some(free) if free < orig + (32 << 20) => return self.error(ErrorCode::NoSpace, None),
+            Some(_) => {}
+        }
+        // A new or emptied file: an incremental save copies the original into it, then appends.
+        if std::fs::File::create(target).is_err() {
+            return self.error(ErrorCode::SaveFailed, None);
+        }
+        let Some(doc) = self.doc.as_ref() else { return };
+        let incremental = doc.can_save_incrementally();
+        let marks = doc.session_marks();
+        let t0 = Instant::now();
+        self.set_step(Step { page: -1, stage: Stage::Read, t0, next: Some(Self::first_tick()), guard: None, save: Some(target.to_path_buf()) });
+        let written = if incremental { doc.save_incremental(target) } else { doc.save_full(target) };
+        self.watch_stop();
+        mem::trim();
+        // TL.4b belt: after the mark / clear the session's markups must all still be there.
+        let lost = incremental && doc.session_marks() != marks;
+        let checked = written.and_then(|_| doc.check_saved(target, incremental));
+        mem::trim();
+        if lost || checked.is_err() {
+            let _ = std::fs::remove_file(target);
+            self.error(ErrorCode::SaveFailed, None);
+            if lost {
+                // The open document can no longer be trusted: nothing more is taken from it until it
+                // is opened again, and the journal (untouched) brings the markups back then.
+                self.broken = true;
+                self.emit(Event::Reload);
+            }
+            return;
+        }
+        let bytes = std::fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+        if let Some(ed) = self.editor.as_mut() {
+            ed.mark_saved();
+        }
+        let (mut old_journal, mut new_journal) = (String::new(), String::new());
+        let mut pending = PendingDone { old: None, new: None };
+        if let Some(j) = self.journal.as_mut() {
+            let old = j.fingerprint();
+            // TL.19 (R1): the same bytes as the journal's own file (a save with no edit since the
+            // last one) is no re-key: re-keying onto its own name would empty it, and SaveDone
+            // would then delete it. Empty tokens; SaveDone deletes nothing.
+            match Fingerprint::of_path(target).and_then(|fp| if fp == old { Ok(None) } else { j.rekey(fp).map(|_| Some(fp)) }) {
+                Ok(None) => {}
+                Ok(Some(new)) => {
+                    old_journal = old.token();
+                    new_journal = new.token();
+                    pending = PendingDone { old: Some(old), new: Some(new) };
+                }
+                Err(_) => self.journal = None,
+            }
+        }
+        self.awaiting_done = Some(pending);
+        self.emit(Event::Saved { bytes, incremental, old_journal, new_journal });
+    }
+
+    /// `SaveDone{ok}` (TL4-2): the app has finished (or given up on) the outside step of the last save.
+    fn save_done(&mut self, ok: bool) {
+        let Some(p) = self.awaiting_done.take() else { return };
+        if !ok {
+            if let Some(ed) = self.editor.as_mut() {
+                ed.unmark_saved();
+            }
+        }
+        let Some(dir) = self.journal.as_ref().map(|j| j.dir().to_path_buf()) else { return };
+        match (ok, p.old, p.new) {
+            (true, Some(old), _) => {
+                let _ = Journal::remove(&dir, old);
+            }
+            // Not finished: back to the journal of the state before the save.
+            (false, Some(old), Some(new)) => {
+                self.journal = Journal::open(&dir, old).ok().map(|(j, _)| j);
+                let _ = Journal::remove(&dir, new);
+            }
+            _ => {}
+        }
+    }
+
+    /// TL.3: open the document's journal in `dir` and apply its records again (steps, undos, redos, in
+    /// order). Replay stops at the first record that does not apply. `Restored` is sent when at least
+    /// one record was applied. Without an editor (not a PDF, no markups allowed) there is no journal.
+    fn restore(&mut self, path: &str, dir: &Path) {
+        let (Some(doc), Some(ed)) = (self.doc.as_ref(), self.editor.as_mut()) else { return };
+        let Ok(fp) = Fingerprint::of_path(Path::new(path)) else { return };
+        let Ok((journal, records)) = Journal::open(dir, fp) else { return };
+        let mut steps = 0u32;
+        for r in records {
+            let ok = match r {
+                Record::Step(s) => ed.apply(doc, s).is_ok(),
+                Record::Undo => ed.undo(doc).is_ok(),
+                Record::Redo => ed.redo(doc).is_ok(),
+            };
+            if !ok {
+                break;
+            }
+            ed.take_record(); // already in the journal
+            steps += 1;
+        }
+        self.journal = Some(journal);
+        if steps > 0 {
+            self.emit(Event::Restored { steps });
         }
     }
 
@@ -1127,4 +1424,63 @@ impl Worker {
             Err(e) => self.error(code_of(&e, ErrorCode::RenderFailed), Some(id)),
         }
     }
+
+    /// `Layer`: the live annotations of `page` alone, see-through (TL.2). Reads nothing into the list.
+    #[allow(clippy::too_many_arguments)]
+    fn layer(&mut self, id: u64, page: i32, zoom: f32, x0: i32, y0: i32, w: u32, h: u32, gen: u64, rev: u64) {
+        self.drain();
+        let newer = self.pending.iter().any(|r| matches!(r, Request::Layer { gen: g, .. } if *g > gen));
+        if newer || self.cancel_pending() {
+            return self.emit(Event::LayerSkipped { id, gen });
+        }
+        if let Err(code) = self.check_page(page) {
+            return self.error(code, Some(id));
+        }
+        let Some(doc) = self.doc.as_ref() else { return self.error(ErrorCode::NoDocument, Some(id)) };
+        if doc.live(page).is_empty() {
+            return self.emit(Event::LayerSkipped { id, gen });
+        }
+        if !self.begin_run() {
+            return self.emit(Event::LayerSkipped { id, gen });
+        }
+        let res = {
+            let cookie = self.shared.cookie.mupdf();
+            doc.render_layer(page, zoom, x0, y0, w, h, Some(&cookie))
+        };
+        if self.run_stopped().is_some() {
+            return self.emit(Event::LayerSkipped { id, gen });
+        }
+        match res {
+            Ok(Some(r)) => {
+                let i = Image::from(r);
+                self.emit(Event::Layer { id, gen, page, rev, rgba: i.rgba, w: i.w, h: i.h, render_ms: i.ms });
+            }
+            Ok(None) => self.emit(Event::LayerSkipped { id, gen }),
+            Err(e) => self.error(code_of(&e, ErrorCode::RenderFailed), Some(id)),
+        }
+    }
+}
+
+/// The journals of a save that waits for `SaveDone`: re-keyed from `old` to `new` (None: no journal).
+struct PendingDone {
+    old: Option<Fingerprint>,
+    new: Option<Fingerprint>,
+}
+
+/// Free bytes for an unprivileged writer in the folder `dir` (None if it cannot be read: no such folder).
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid C string and an out struct of the right type.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    Some(s.f_bavail as u64 * s.f_frsize as u64)
+}
+
+/// Requests served before queued tiles and regions (TL.2: an edit's layer must not wait behind a
+/// sharp view). They never pass anything else (open, close, page change, cancel).
+fn jumps_tiles(r: &Request) -> bool {
+    matches!(r, Request::Edit { .. } | Request::Undo | Request::Redo | Request::Annots { .. } | Request::AnnotIndex { .. } | Request::Layer { .. })
 }

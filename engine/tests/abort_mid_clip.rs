@@ -12,6 +12,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 
+use greenline_engine::api::{AnnotId, EditOp, EditStep};
+use greenline_engine::edit::Editor;
 use greenline_engine::{guard, Cookie, Doc};
 
 /// Fill operators inside the clip: enough that the draw takes far longer than the abort takes to land.
@@ -30,6 +32,38 @@ fn clip_pdf() -> Vec<u8> {
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 600] /Contents 4 0 R /Resources << >> >>".to_string(),
         format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// TL.2: the same clip and fills as the appearance stream of a Square annotation that is in the file
+/// (the page itself is empty). Deleting it and undoing the delete makes it live with that appearance.
+fn clip_annot_pdf() -> Vec<u8> {
+    let mut content = String::from("q 10 10 580 580 re W n\n");
+    for i in 0..FILLS {
+        let (x, y) = ((i * 7) % 560 + 15, (i * 13) % 560 + 15);
+        content.push_str(&format!("{} 0 0 rg {x} {y} 6 6 re f\n", (i % 10) as f32 / 10.0));
+    }
+    content.push_str("Q\n");
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 600] /Contents 4 0 R /Resources << >> /Annots [5 0 R] >>".to_string(),
+        "<< /Length 0 >>\nstream\nendstream".to_string(),
+        "<< /Type /Annot /Subtype /Square /Rect [0 0 600 600] /F 4 /P 3 0 R /AP << /N 6 0 R >> >>".to_string(),
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 600 600] /Length {} >>\nstream\n{content}endstream", content.len()),
     ];
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offs = Vec::new();
@@ -82,9 +116,17 @@ fn child(case: &str) {
     let dir = std::env::temp_dir().join(format!("gl-abort-clip-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("clip.pdf");
-    std::fs::write(&path, clip_pdf()).unwrap();
+    std::fs::write(&path, if case == "layer" { clip_annot_pdf() } else { clip_pdf() }).unwrap();
     let doc = Doc::open(&path).unwrap();
     let (ok, at) = match case {
+        // TL.2: a layer draw (only the live annotations) aborted inside the appearance's clip.
+        "layer" => {
+            let mut ed = Editor::new(&doc).unwrap();
+            ed.apply(&doc, EditStep { ops: vec![EditOp::Delete { page: 0, id: AnnotId::Obj(5) }] }).unwrap();
+            ed.undo(&doc).unwrap();
+            assert_eq!(doc.live(0), vec![5], "the annotation is live");
+            draw_with_abort(|c| doc.render_layer(0, 4.0, 0, 0, 2400, 2400, Some(c)).is_ok())
+        }
         "list" => {
             let built = doc.build_display_list(0).unwrap();
             draw_with_abort(|c| built.list.render_region_cookie(4.0, 0, 0, 2400, 2400, Some(c)).is_ok())
@@ -140,7 +182,7 @@ fn run_case(name: &str, case: &str) {
         let num = |k: &str| -> i64 { b.split(k).nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
         let (fin, full) = (num("final="), num("full="));
         assert!(fin > 0 && fin < full / 2, "the aborted build stopped early: {fin} of {full}");
-    } else if case != "direct" {
+    } else if case != "direct" && case != "layer" {
         // Replaying a list stops with the clip still open, so closing the device must fail (and be
         // returned as an error). The direct draw stays Ok: MuPDF's PDF interpreter pops the clip itself.
         assert!(line.contains("ok=false"), "the aborted list draw returned an error: {line}");
@@ -160,6 +202,11 @@ fn list_fit_aborted_inside_a_clip_does_not_end_the_process() {
 #[test]
 fn direct_region_aborted_inside_a_clip_does_not_end_the_process() {
     run_case("direct_region_aborted_inside_a_clip_does_not_end_the_process", "direct");
+}
+
+#[test]
+fn layer_aborted_inside_a_clip_does_not_end_the_process() {
+    run_case("layer_aborted_inside_a_clip_does_not_end_the_process", "layer");
 }
 
 #[test]

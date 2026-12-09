@@ -239,7 +239,7 @@ unzip -qq -o -d "$T/abs_x" "$T/abs.zip" </dev/null >/dev/null 2>&1
 ABSRC=$?
 if ((ABSRC == 1)); then report "fixture check: real unzip exits 1 on the absolute-path zip" 1 ""; else report "fixture check: real unzip exits 1 on the absolute-path zip" 0 "unzip rc=$ABSRC"; fi
 # (since DS3.6 #4 the leading / is caught by the plain-form name check, before unzip runs)
-expect_fail "zip that makes unzip exit 1 (warning) fails, never passes" "$T/abs.zip" "cannot be inspected"
+expect_fail "zip that makes unzip exit 1 (warning) fails, never passes" "$T/abs.zip" "not in plain form"
 
 # (ii) a unzip stand-in that skips one member and exits 1, as the unzip manual describes for
 # unsupported methods or unknown passwords (the real unzip here exits 81 for those, so simulate).

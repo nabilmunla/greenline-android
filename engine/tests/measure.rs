@@ -91,7 +91,7 @@ fn scripted_run(file: &ResultsFile, pdf: &Path, label: Label) {
     let probe = probe_fd(fd.as_raw_fd());
     assert!(probe.seekable);
     let e = Engine::start().expect("engine");
-    assert!(e.send(Request::Open { path: format!("/proc/self/fd/{}", fd.as_raw_fd()) }));
+    assert!(e.send(Request::Open { path: format!("/proc/self/fd/{}", fd.as_raw_fd()), journal: None }));
     let (pages, open_ms) = match wait(&e, &mut run, |ev| matches!(ev, Event::Opened { .. })) {
         Event::Opened { pages, open_ms } => (pages, open_ms),
         _ => unreachable!(),

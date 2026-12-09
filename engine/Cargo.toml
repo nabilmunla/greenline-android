@@ -9,8 +9,10 @@ description = "Greenline PDF engine: a thin, print-free, JSON-free API over MuPD
 name = "greenline_engine"
 
 [dependencies]
-# Same pin and features as spike/, so the proven aarch64-linux-android cross-compile keeps working.
-mupdf = { version = "=0.8.0", default-features = false }
+# Same pin as spike/, so the proven aarch64-linux-android cross-compile keeps working. `base14-fonts`
+# (TL.0): the 14 standard fonts are built in, so non-embedded Helvetica etc. are drawn (sheet text, text
+# boxes, measurement labels). Without it mupdf-sys builds with TOFU_BASE14 and such text is not drawn.
+mupdf = { version = "=0.8.0", default-features = false, features = ["base14-fonts"] }
 # Only for the `fz_cookie` type, to check the worker's shared cookie layout at compile time. No default
 # features, so the C build's feature set stays exactly what `mupdf` enables.
 mupdf-sys = { version = "=0.8.0", default-features = false }

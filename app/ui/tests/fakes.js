@@ -26,7 +26,7 @@
       exitCbs: [],
       listeners: {},
     };
-    const calls = { invoke: [], open: [], resume: 0, listen: [] };
+    const calls = { invoke: [], open: [], resume: 0, listen: [], seq: [] }; // seq: every invoke ("cmd") and open ("open:kind") in the order made
     const timers = [];
     const seq = (v, i) => (Array.isArray(v) ? v[Math.min(i, v.length - 1)] : v);
     let progressN = 0, installN = 0, downloadN = 0;
@@ -36,6 +36,7 @@
 
     function invoke(cmd, args) {
       calls.invoke.push({ cmd: cmd, args: args });
+      calls.seq.push(cmd);
       switch (cmd) {
         case "list_recents":
           if (opts.listReject) return Promise.reject(new Error("boom"));
@@ -55,6 +56,17 @@
         }
         case "move_to_back":
           return Promise.resolve(true);
+        case "save_into_recover":
+          // TL.18: start-up recovery of a "Save into the original" (saveinto.rs): "NOTHING" (default), "PUT_BACK", "LEFT_ALONE", "RETRY"
+          // (opts.intoRecover); opts.intoRecoverReject rejects with that value.
+          if (opts.intoRecoverReject !== undefined) return Promise.reject(opts.intoRecoverReject);
+          return Promise.resolve(opts.intoRecover === undefined ? "NOTHING" : opts.intoRecover);
+        case "save_recover":
+          // TL.12: what start-up recovery answers: a message code ("LAST_SAVE_DID_NOT_FINISH") or null (opts.recover; opts.recoverReject)
+          // recoverHold: true -> it stays pending until fake.st.finishRecover()
+          if (opts.recoverHold) return new Promise((res) => { st.finishRecover = () => res(opts.recover === undefined ? null : opts.recover); });
+          if (opts.recoverReject !== undefined) return Promise.reject(opts.recoverReject);
+          return Promise.resolve(opts.recover === undefined ? null : opts.recover);
         case "update_check": {
           if (opts.updateCheckReject !== undefined) return Promise.reject(opts.updateCheckReject);
           if (!opts.updateAvailable) return Promise.resolve({ available: false });
@@ -98,6 +110,7 @@
     const viewer = {
       open: function (source, startPage) {
         calls.open.push({ source: source, startPage: startPage });
+        calls.seq.push("open:" + source.kind);
         if (opts.open) return Promise.resolve(opts.open(source, startPage));
         if (source.kind === "incoming") return Promise.resolve({ error: "E_NONE" });
         return Promise.resolve({ pages: 12 });
@@ -194,5 +207,271 @@
     return out;
   }
 
-  window.GLFakes = { make: make, load: load, sleep: sleep, recents: recents, thumb: thumb };
+  // An honest edit and layer fake for the viewer's tool mode (task TL.8): the adapter object
+  //   edit(step) -> Promise<{rev}>, undo() / redo() -> Promise<{rev}>, layer(req) -> Promise<{rgba, w, h, rev} | null>
+  // It keeps the edits (st.items: {name, page, data}), bumps rev once per step / undo / redo, and answers a
+  // layer request with the content and the rev it has WHEN IT ANSWERS (like the engine), drawn into straight-alpha
+  // RGBA. Options: editDelay, layerDelay (ms, default 0); editFail (true | array of booleans per call | function(n));
+  // tint [r,g,b] 0..1 (layers use this colour instead of the annotation's own); layerNull (layers are skipped).
+  // Test controls: holdLayers() makes layer answers wait until releaseLayers(); calls lists every call as a deep copy.
+  // TL.9: edit takes add / change / delete ops (undo and redo are honest for each); annots(page) lists the page's
+  // markups ({id, data}); seed([{page, data}]) puts in-file markups (ids {obj}) in; option annotsDelay (ms).
+  function makeBackend(opts) {
+    opts = opts || {};
+    const st = {
+      rev: 0, items: [], undo: [], redo: [], held: false, waiting: [], nextObj: 7,
+      gcc: opts.scales === undefined || opts.scales === null ? null : (typeof opts.scales === "string" ? opts.scales : JSON.stringify(opts.scales)),
+    };
+    const calls = { edit: [], undo: 0, redo: 0, layer: [], annots: [], scales: 0, index: [], turns: [] };
+    const clone = (v) => JSON.parse(JSON.stringify(v));
+    const later = (ms, f) => new Promise((res, rej) => setTimeout(() => { try { res(f()); } catch (e) { rej(e); } }, ms || 0));
+    const hex = (n) => { let s = ""; while (s.length < n) s += Math.floor(Math.random() * 16).toString(16); return s; };
+
+    function edit(step) {
+      calls.edit.push(clone(step));
+      const n = calls.edit.length - 1;
+      const f = opts.editFail;
+      const fail = typeof f === "function" ? f(n) : Array.isArray(f) ? f[n] : f;
+      return later(opts.editDelay, () => {
+        if (fail || !step || !Array.isArray(step.ops) || !step.ops.length) throw { code: "EditFailed" };
+        // A step is a group of ops, applied as one: each op leaves an undo and a redo closure; a bad op rolls the
+        // earlier ones back. (Items: {name | obj, page, data}; an id is {name} for a markup of this session and
+        // {obj} for one that was in the file.)
+        const group = [];
+        const rollback = () => { for (let i = group.length - 1; i >= 0; i--) group[i].undo(); };
+        for (const op of step.ops) {
+          try {
+            if (op.op === "add") {
+              if (!op.data) throw { code: "EditFailed" };
+              const it = { name: op.name || "gl-" + hex(16), page: op.page, data: clone(op.data) };
+              st.items.push(it);
+              group.push({
+                undo: () => { st.items.splice(st.items.indexOf(it), 1); },
+                redo: () => { st.items.push(it); },
+              });
+            } else if (op.op === "change") {
+              const it = find(op.id, op.page);
+              if (!it || !op.data) throw { code: "EditFailed" };
+              const before = it.data, after = clone(op.data);
+              it.data = after;
+              group.push({ undo: () => { it.data = before; }, redo: () => { it.data = after; } });
+            } else if (op.op === "delete") {
+              const it = find(op.id, op.page);
+              if (!it) throw { code: "EditFailed" };
+              const at = st.items.indexOf(it);
+              st.items.splice(at, 1);
+              group.push({
+                undo: () => { st.items.splice(at, 0, it); },
+                redo: () => { st.items.splice(st.items.indexOf(it), 1); },
+              });
+            } else if (op.op === "set_scales") {
+              // TL.10: replaces only the `scales` member of the file's GCCData (the rest, viewports too, stays)
+              let sc = null;
+              try { sc = JSON.parse(op.json); } catch (_) { /* refused below */ }
+              if (!sc || typeof sc !== "object" || Array.isArray(sc)) throw { code: "EditFailed" };
+              const before = st.gcc;
+              let root = {};
+              try { root = before ? JSON.parse(before) : {}; } catch (_) { root = {}; }
+              root.scales = sc;
+              const after = JSON.stringify(root);
+              st.gcc = after;
+              group.push({ undo: () => { st.gcc = before; }, redo: () => { st.gcc = after; } });
+            } else {
+              throw { code: "EditFailed" };
+            }
+          } catch (e) { rollback(); throw e; }
+        }
+        st.undo.push(group);
+        st.redo = [];
+        st.rev++;
+        return { rev: st.rev };
+      });
+    }
+    function find(id, page) {
+      if (!id) return null;
+      return st.items.find((it) => it.page === page && (id.obj !== undefined ? it.obj === id.obj : it.name === id.name)) || null;
+    }
+    function undo() {
+      calls.undo++;
+      return later(opts.editDelay, () => {
+        const g = st.undo.pop();
+        if (!g) throw { code: "EditFailed" };
+        for (let i = g.length - 1; i >= 0; i--) g[i].undo();
+        st.redo.push(g);
+        st.rev++;
+        return { rev: st.rev };
+      });
+    }
+    function redo() {
+      calls.redo++;
+      return later(opts.editDelay, () => {
+        const g = st.redo.pop();
+        if (!g) throw { code: "EditFailed" };
+        for (const o of g) o.redo();
+        st.undo.push(g);
+        st.rev++;
+        return { rev: st.rev };
+      });
+    }
+    // annots(page) -> Promise<[{id, data}]>: the markups of a page (a copy), in paint order.
+    function annots(page) {
+      calls.annots.push(page);
+      return later(opts.annotsDelay, () => st.items.filter((it) => it.page === page).map((it) => ({
+        id: it.obj !== undefined ? { obj: it.obj } : { name: it.name }, data: clone(it.data),
+      })));
+    }
+    // TL.11: annotIndex({page(page0, items), done({pages, failed}), cancelled(), failed(code)}) -> {stop()}: the comments list's
+    // index, streamed page by page (pages with markups only, ascending) like the real adapter; items are
+    // {id, kind, measure, text, rect}. Options: indexDelay (ms before each page), indexFail (the run fails at once).
+    // calls.index lists the runs ({stopped, ended}); cancelIndex() is the engine stopping the running one (cancelled()).
+    let indexLive = null;
+    function annotIndex(h) {
+      const run = { stopped: false, ended: false, h };
+      calls.index.push(run);
+      indexLive = run;
+      const box = (d) => {
+        if (Array.isArray(d.rect) && d.rect.length === 4 && d.rect.some((v) => v !== 0)) return d.rect.slice();
+        const all = [].concat(d.points || [], ...(d.ink || []));
+        if (!all.length) return [0, 0, 0, 0];
+        const xs = all.map((p) => p[0]), ys = all.map((p) => p[1]);
+        return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+      };
+      const pages = Array.from(new Set(st.items.map((it) => it.page))).sort((a, b) => a - b);
+      let i = 0;
+      const step = () => {
+        if (run.stopped || run.ended) return;
+        if (opts.indexFail) { run.ended = true; if (h.failed) h.failed("E_ENGINE"); return; }
+        if (i >= pages.length) { run.ended = true; if (h.done) h.done({ pages: pages.length ? pages[pages.length - 1] + 1 : 0, failed: 0 }); return; }
+        const page = pages[i++];
+        h.page(page, st.items.filter((it) => it.page === page).map((it) => ({
+          id: it.obj !== undefined ? { obj: it.obj } : { name: it.name }, kind: it.data.kind, measure: it.data.measure ? it.data.measure.kind : null,
+          text: it.data.text || "", rect: box(it.data),
+        })));
+        setTimeout(step, opts.indexDelay || 0);
+      };
+      setTimeout(step, opts.indexDelay || 0);
+      return { stop() { run.stopped = true; } };
+    }
+    function cancelIndex() {
+      const r = indexLive;
+      if (!r || r.stopped || r.ended) return;
+      r.ended = true;
+      if (r.h.cancelled) r.h.cancelled();
+    }
+    // TL.10: scales() -> Promise<string | null>: the file's whole GCCData JSON text (null: the file has none). Options:
+    // scales (the GCCData as an object or text), scalesDelay (ms), scalesFail (true: the call is refused).
+    function scales() {
+      calls.scales++;
+      return later(opts.scalesDelay, () => {
+        if (opts.scalesFail) throw { code: "ScalesFailed" };
+        return st.gcc;
+      });
+    }
+    // TL.22: pageTurn(page) -> Promise<0|90|180|270>, the engine's PageInfo. Options: turns ({page: turn}; absent: 0),
+    // turnsDelay (ms). Present only with the `turns` option (else the adapter has no pageTurn, as before TL.22).
+    function pageTurn(page) {
+      calls.turns.push(page);
+      return later(opts.turnsDelay, () => (opts.turns && opts.turns[page]) || 0);
+    }
+    // Markups that were already in the file (ids {obj: N}): not undoable, no revision change.
+    function seed(list) {
+      for (const s of list) st.items.push({ obj: s.obj !== undefined ? s.obj : st.nextObj++, page: s.page, data: clone(s.data) });
+    }
+    // req: { page, zoom (device px per point), x0, y0 (device px of the area's top-left at that zoom), w, h, gen, rev }
+    function render(req) {
+      const c = new OffscreenCanvas(req.w, req.h);
+      const g = c.getContext("2d");
+      g.lineJoin = "round";
+      g.lineCap = "round";
+      const X = (p) => p[0] * req.zoom - req.x0, Y = (p) => p[1] * req.zoom - req.y0;
+      for (const it of st.items) {
+        if (it.page !== req.page) continue;
+        const d = it.data, col = opts.tint || d.color;
+        g.strokeStyle = "rgb(" + col.map((v) => Math.round(v * 255)).join(",") + ")";
+        g.lineWidth = d.width * req.zoom;
+        const path = (pts, close) => {
+          g.beginPath();
+          pts.forEach((p, i) => (i ? g.lineTo(X(p), Y(p)) : g.moveTo(X(p), Y(p))));
+          if (close) g.closePath();
+          g.stroke();
+        };
+        if (d.kind === "Ink") d.ink.forEach((s) => path(s, false));
+        else if (d.kind === "Line" || d.kind === "PolyLine") path(d.points, false);
+        else if (d.kind === "Polygon") path(d.points, true);
+        else if (d.kind === "Square") path([[d.rect[0], d.rect[1]], [d.rect[2], d.rect[1]], [d.rect[2], d.rect[3]], [d.rect[0], d.rect[3]]], true);
+      }
+      return new Uint8ClampedArray(g.getImageData(0, 0, req.w, req.h).data);
+    }
+    function layer(req) {
+      calls.layer.push(clone(req));
+      const answer = () => (opts.layerNull ? null : { rgba: render(req), w: req.w, h: req.h, rev: st.rev });
+      if (st.held) return new Promise((res) => st.waiting.push(() => res(answer())));
+      return later(opts.layerDelay, answer);
+    }
+    return {
+      edit, undo, redo, layer, annots, annotIndex, cancelIndex, scales, seed, calls, st,
+      pageTurn: opts.turns ? pageTurn : undefined,
+      get rev() { return st.rev; },
+      holdLayers() { st.held = true; },
+      releaseLayers() { st.held = false; const w = st.waiting; st.waiting = []; w.forEach((f) => f()); },
+    };
+  }
+
+  // The app's save, share and restore commands (TL.12; src-tauri/src/savecopy.rs and markup.rs) as one fake that a stub
+  // invoke() asks first: app.invoke(cmd, args) -> a promise, or undefined when the command is none of these.
+  //   save_begin -> null | rejects {code}    save_copy -> {bytes, incremental, old_journal, new_journal} | rejects {code}
+  //   publish_copy {oldJournal, newJournal} -> the recent id | rejects {code}    save_done {ok} -> true
+  //   share_copy -> null | rejects {code}    restored -> the unsaved steps the journal brought back (once, then 0)
+  //   save_into (TL.17/18, src-tauri/src/saveinto.rs) -> one code: "SAVED" (default), a reason code of 3.6, "UNCHANGED",
+  //     "PUT_BACK_FAILED" (opts.into) | rejects {code} (opts.intoFail)
+  // Options (each a code string, or a function(n) of the call number from 0 returning a code or nothing):
+  //   beginFail, copyFail, publishFail, doneFail, shareFail, intoFail; into (the answer, default "SAVED"); restoredSteps (default 0);
+  //   journals [old, new] (default "11", "12").
+  // Test controls: calls (every call as {cmd, args}), cmds() (their names), count(cmd), hold(cmd) -> {release()}: the next calls of
+  // that command wait until released (like a slow phone).
+  function makeSaveApp(opts) {
+    opts = opts || {};
+    const calls = [], held = {}, n = {};
+    let steps = opts.restoredSteps | 0;
+    const pick = (v, i) => (typeof v === "function" ? v(i) : v);
+    const journals = opts.journals || ["11", "12"];
+    const answers = {
+      save_begin: () => null,
+      save_copy: () => ({ bytes: 123456, incremental: true, old_journal: journals[0], new_journal: journals[1] }),
+      publish_copy: () => "recent-copy",
+      save_done: () => true,
+      share_copy: () => null,
+      restored: () => { const s = steps; steps = 0; return s; },
+      save_into: () => { const v = pick(opts.into, n.save_into); return v === undefined || v === null ? "SAVED" : v; },
+      save_end: () => true, // TL.21 (R2): the clean end of a save into the original
+    };
+    const failOf = { save_begin: opts.beginFail, save_copy: opts.copyFail, publish_copy: opts.publishFail, save_done: opts.doneFail, share_copy: opts.shareFail,
+      save_into: opts.intoFail };
+    function invoke(cmd, args) {
+      if (!Object.prototype.hasOwnProperty.call(answers, cmd)) return undefined;
+      calls.push({ cmd: cmd, args: args === undefined ? undefined : JSON.parse(JSON.stringify(args)) });
+      const i = n[cmd] = (n[cmd] === undefined ? 0 : n[cmd] + 1);
+      return (async () => {
+        if (held[cmd]) await held[cmd].p;
+        const code = pick(failOf[cmd], i);
+        if (code) throw { code: code };
+        return answers[cmd]();
+      })();
+    }
+    return {
+      invoke, calls,
+      cmds: () => calls.map((c) => c.cmd),
+      count: (cmd) => calls.filter((c) => c.cmd === cmd).length,
+      hold(cmd) {
+        let go;
+        const p = new Promise((r) => { go = r; });
+        held[cmd] = { p: p, release() { delete held[cmd]; go(); } };
+        return held[cmd];
+      },
+      // TL.24: the journal will bring `n` steps back at the next open (what the engine's Restored event counts).
+      setRestored(n) { steps = n | 0; },
+    };
+  }
+
+  window.GLFakes = { make: make, load: load, sleep: sleep, recents: recents, thumb: thumb, makeBackend: makeBackend, makeSaveApp: makeSaveApp };
 })();

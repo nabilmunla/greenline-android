@@ -79,6 +79,128 @@ pub fn pdf_with_pages(name: &str, sizes: &[(u32, u32)]) -> PathBuf {
     path
 }
 
+/// A PDF built from plain object bodies: object `i + 1` is `objs[i]` (a dictionary, with its stream when
+/// the second item is `Some`; `/Length` is added for streams). Object 1 must be the catalog. Classic
+/// xref table, correct offsets. Returns the bytes; nothing is written.
+pub fn build_pdf(objs: &[(String, Option<Vec<u8>>)]) -> Vec<u8> {
+    let mut out: Vec<u8> = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offs = Vec::with_capacity(objs.len());
+    for (i, (body, stream)) in objs.iter().enumerate() {
+        offs.push(out.len());
+        match stream {
+            None => out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", i + 1, body).as_bytes()),
+            Some(s) => {
+                let dict = body.trim_end();
+                let dict = dict.strip_suffix(">>").expect("stream object body must be a dictionary");
+                out.extend_from_slice(format!("{} 0 obj\n{dict} /Length {} >>\nstream\n", i + 1, s.len()).as_bytes());
+                out.extend_from_slice(s);
+                out.extend_from_slice(b"\nendstream\nendobj\n");
+            }
+        }
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in &offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// Like [`build_pdf`], but the cross-reference is a stream (PDF 1.5 `/Type /XRef`, uncompressed, `/W [1 4 2]`)
+/// instead of a classic table. The xref stream is the last object.
+pub fn build_pdf_xref_stream(objs: &[(String, Option<Vec<u8>>)]) -> Vec<u8> {
+    let mut out: Vec<u8> = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offs = Vec::with_capacity(objs.len() + 1);
+    for (i, (body, stream)) in objs.iter().enumerate() {
+        offs.push(out.len());
+        match stream {
+            None => out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", i + 1, body).as_bytes()),
+            Some(s) => {
+                let dict = body.trim_end().strip_suffix(">>").expect("stream object body must be a dictionary");
+                out.extend_from_slice(format!("{} 0 obj\n{dict} /Length {} >>\nstream\n", i + 1, s.len()).as_bytes());
+                out.extend_from_slice(s);
+                out.extend_from_slice(b"\nendstream\nendobj\n");
+            }
+        }
+    }
+    let xnum = objs.len() + 1;
+    let xref = out.len();
+    offs.push(xref);
+    let mut rows: Vec<u8> = vec![0, 0, 0, 0, 0, 0xff, 0xff];
+    for o in &offs {
+        rows.push(1);
+        rows.extend_from_slice(&(*o as u32).to_be_bytes());
+        rows.extend_from_slice(&[0, 0]);
+    }
+    out.extend_from_slice(
+        format!(
+            "{xnum} 0 obj\n<< /Type /XRef /Size {} /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n",
+            xnum + 1,
+            rows.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&rows);
+    out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    out
+}
+
+/// `n` pages of 612 x 792 with a simple drawing, as [`build_pdf`] objects (catalog, page tree, then
+/// content + page for each page).
+pub fn simple_pages(n: usize) -> Vec<(String, Option<Vec<u8>>)> {
+    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 4 + i * 2)).collect();
+    let mut v = vec![
+        obj("<< /Type /Catalog /Pages 2 0 R >>"),
+        obj(format!("<< /Type /Pages /Count {n} /Kids [{}] >>", kids.join(" "))),
+    ];
+    for i in 0..n {
+        v.push(stream("<< >>", b"0 0 1 rg 100 100 306 198 re f 0 0.6 0 rg 20 20 60 60 re f\n".to_vec()));
+        v.push(obj(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R >>", 3 + i * 2)));
+    }
+    v
+}
+
+/// `bytes` written to the test tmp dir as `name`.
+pub fn write_tmp(name: &str, bytes: &[u8]) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&path, bytes).expect("write test file");
+    path
+}
+
+/// A dictionary-only object for [`build_pdf`].
+pub fn obj(body: impl Into<String>) -> (String, Option<Vec<u8>>) {
+    (body.into(), None)
+}
+
+/// A stream object for [`build_pdf`] (`dict` without `/Length`).
+pub fn stream(dict: impl Into<String>, data: impl Into<Vec<u8>>) -> (String, Option<Vec<u8>>) {
+    (dict.into(), Some(data.into()))
+}
+
+/// A corpus file that a test needs: panics (the test FAILS, it does not skip) when it is absent.
+pub fn need_corpus(name: &str) -> PathBuf {
+    match corpus(name) {
+        Some(p) => p,
+        None => panic!("corpus file {name} is missing: run python3 tools/mkcorpus.py corpus lines set big (git-ignored)"),
+    }
+}
+
+/// Pixels in `img` inside the pixel rect [x0, x1) x [y0, y1) whose R, G and B are all below 128.
+pub fn dark_in(img: &Rgba, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
+    let mut n = 0;
+    for y in y0.min(img.height)..y1.min(img.height) {
+        for x in x0.min(img.width)..x1.min(img.width) {
+            let i = ((y * img.width + x) * 4) as usize;
+            let p = &img.data[i..i + 4];
+            if p[0] < 128 && p[1] < 128 && p[2] < 128 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// How different two RGBA images are: (pixels differing by more than `tol` in any channel, max channel delta).
 pub fn diff(a: &Rgba, b: &Rgba, tol: u8) -> (usize, u8) {
     assert_eq!((a.width, a.height), (b.width, b.height), "image sizes differ");

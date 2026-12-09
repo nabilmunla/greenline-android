@@ -49,7 +49,7 @@ fn until(e: &Engine, timeout: Duration, stop: impl Fn(&Event) -> bool) -> Vec<(I
 }
 
 fn open(e: &Engine, path: &std::path::Path) -> i32 {
-    assert!(e.send(Request::Open { path: path.to_str().unwrap().into() }));
+    assert!(e.send(Request::Open { path: path.to_str().unwrap().into(), journal: None }));
     match next(e, LONG) {
         Event::Opened { pages, .. } => pages,
         other => panic!("expected Opened, got {}", short(&other)),

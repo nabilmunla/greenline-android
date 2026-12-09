@@ -9,7 +9,8 @@
 // verify():   same package name, higher version code, and signed by exactly the installed certificates.
 //
 // Nothing about the user or their files is sent; the request carries a fixed User-Agent only. Every
-// failure is a fixed E_UPDATE_* code; nothing is logged.
+// failure is a fixed E_UPDATE_* code; nothing is logged. Each request also has one overall deadline
+// (UpdateCore.DOWNLOAD_DEADLINE_MS / API_DEADLINE_MS) beside the per-read timeout; past it: E_UPDATE_NETWORK.
 package com.greenline.glfile
 
 import android.app.Activity
@@ -21,7 +22,6 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
-import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -93,6 +93,7 @@ class GlUpdater(private val activity: Activity) {
             ready = true
         } catch (e: UpdateCore.Rejected) {
             file.delete()
+            File(file.parentFile, "greenline-update.part").delete()
             throw e
         } finally {
             busy = false
@@ -137,12 +138,15 @@ class GlUpdater(private val activity: Activity) {
     }
 
     /** HTTPS GET with a size cap, into a file (returns the byte count). */
-    private fun getFile(url: String, cap: Long, into: File): Long = fetch(url, cap, false, into).first
+    private fun getFile(url: String, cap: Long, into: File): Long =
+        fetch(url, cap, false, into, UpdateCore.DOWNLOAD_DEADLINE_MS).first
 
     /** HTTPS GET of the GitHub API with a size cap, into memory. */
-    private fun getApi(url: String, cap: Long): ByteArray = fetch(url, cap, true, null).second!!
+    private fun getApi(url: String, cap: Long): ByteArray =
+        fetch(url, cap, true, null, UpdateCore.API_DEADLINE_MS).second!!
 
-    private fun fetch(url: String, cap: Long, api: Boolean, into: File?): Pair<Long, ByteArray?> {
+    private fun fetch(url: String, cap: Long, api: Boolean, into: File?, deadlineMs: Long): Pair<Long, ByteArray?> {
+        val t0 = clock()
         var c: HttpURLConnection? = null
         try {
             c = URL(url).openConnection() as HttpURLConnection
@@ -155,8 +159,17 @@ class GlUpdater(private val activity: Activity) {
             val code = c.responseCode
             if (code != 200) throw UpdateCore.Rejected(if (api && code == 404) "E_UPDATE_BAD_RELEASE" else "E_UPDATE_NETWORK")
             if (c.url.protocol != "https") throw UpdateCore.Rejected("E_UPDATE_BAD_RELEASE")
+            // One overall deadline for the whole request (connect and headers included), on top of the
+            // per-read timeout, so a slow trickle cannot hold the download open for ever.
+            val left = deadlineMs - (clock() - t0)
             c.inputStream.use { input ->
-                return if (into != null) Pair(copy(input, into, cap), null) else Pair(0L, read(input, cap))
+                if (into != null) {
+                    val n = into.outputStream().use { out -> UpdateCore.pump(input, out, cap, left, ::clock) { done = it } }
+                    return Pair(n, null)
+                }
+                val out = java.io.ByteArrayOutputStream()
+                UpdateCore.pump(input, out, cap, left, ::clock)
+                return Pair(0L, out.toByteArray())
             }
         } catch (e: UpdateCore.Rejected) {
             throw e
@@ -167,31 +180,6 @@ class GlUpdater(private val activity: Activity) {
         }
     }
 
-    private fun read(input: InputStream, cap: Long): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
-        val buf = ByteArray(16 * 1024)
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            out.write(buf, 0, n)
-            if (out.size() > cap) throw UpdateCore.Rejected("E_UPDATE_SIZE")
-        }
-        return out.toByteArray()
-    }
-
-    private fun copy(input: InputStream, to: File, cap: Long): Long {
-        var n = 0L
-        to.outputStream().use { out ->
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                val k = input.read(buf)
-                if (k < 0) break
-                n += k
-                if (n > cap) throw UpdateCore.Rejected("E_UPDATE_SIZE")
-                out.write(buf, 0, k)
-                done = n
-            }
-        }
-        return n
-    }
+    /** Monotonic milliseconds, for the overall deadline. */
+    private fun clock(): Long = System.nanoTime() / 1_000_000L
 }
