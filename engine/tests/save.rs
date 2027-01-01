@@ -358,7 +358,7 @@ mod request {
     }
 
     fn open(e: &Engine, path: &Path) {
-        e.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None });
+        e.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None, password: None });
         assert!(matches!(recv(e), Event::Opened { .. }));
     }
 
@@ -783,7 +783,7 @@ mod request {
         let _ = std::fs::remove_dir_all(&dir);
         let src = common::write_tmp("tl4b-belt.pdf", &common::build_pdf(&common::simple_pages(2)));
         let e = Engine::start().unwrap();
-        e.send(Request::Open { path: src.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()) });
+        e.send(Request::Open { path: src.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()), password: None });
         assert!(matches!(recv(&e), Event::Opened { .. }));
         session(&e, 0);
         let journal_before: Vec<(PathBuf, Vec<u8>)> =
@@ -799,7 +799,7 @@ mod request {
             std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).map(|p| (p.clone(), std::fs::read(&p).unwrap())).collect();
         assert_eq!(journal_after, journal_before, "the journal is untouched");
         // what the app then does: open again; the journal brings the session back
-        e.send(Request::Open { path: src.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()) });
+        e.send(Request::Open { path: src.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()), password: None });
         assert!(matches!(recv(&e), Event::Opened { .. }));
         assert_eq!(recv(&e), Event::Restored { steps: 5 });
         assert_eq!(annots(&e, 0).len(), 4);
@@ -843,7 +843,7 @@ mod save_done {
         let dir = tmp(&format!("done-{label}-journal"));
         let _ = std::fs::remove_dir_all(&dir);
         let e = Engine::start().unwrap();
-        e.send(Request::Open { path: src.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()) });
+        e.send(Request::Open { path: src.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()), password: None });
         assert!(matches!(recv(&e), Event::Opened { .. }));
         assert!(matches!(edit(&e, 1, line(100.0)), Event::Edited { .. }));
         assert!(matches!(edit(&e, 2, line(200.0)), Event::Edited { .. }));
@@ -880,7 +880,7 @@ mod save_done {
         drop(e);
         // a reopen of the original replays everything: two steps before the save, one after
         let e = Engine::start().unwrap();
-        e.send(Request::Open { path: src.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()) });
+        e.send(Request::Open { path: src.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()), password: None });
         assert!(matches!(recv(&e), Event::Opened { .. }));
         assert_eq!(recv(&e), Event::Restored { steps: 3 });
     }
@@ -945,7 +945,7 @@ mod save_done {
         assert!(matches!(edit(&e, 9, line(400.0)), Event::Edited { .. }));
         drop(e);
         let e = Engine::start().unwrap();
-        e.send(Request::Open { path: out2.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()) });
+        e.send(Request::Open { path: out2.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()), password: None });
         assert!(matches!(recv(&e), Event::Opened { .. }));
         assert_eq!(recv(&e), Event::Restored { steps: 1 }, "the edit made after the second save comes back");
         e.send(Request::Annots { page: 0 });

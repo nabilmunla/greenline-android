@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
-use greenline_engine::api::{ErrorCode, Event, MemReason, Request, Stage};
+use greenline_engine::api::{ErrorCode, Event, MemReason, Password, Request, Stage};
 // Fixed names of the guard's reasons ("list_guard", "soft_limit", "trim"), the same as the results file.
 use greenline_engine::results::reason_name;
 use greenline_engine::worker::{Engine, EngineClient, Stats};
@@ -56,7 +56,14 @@ pub struct Opened {
     pub open_ms: f64,
     /// Serial of this document; every later event for it carries the same `doc`.
     pub doc: u64,
+    /// The file needed its password (PW.1).
+    pub locked: bool,
+    /// The file takes markups.
+    pub editable: bool,
 }
+
+/// A locked file waiting for its password (PW.1): its fd and what the picker said about it.
+pub type Locked = (OwnedFd, tauri_plugin_glfile::Picked);
 
 #[derive(Default)]
 struct DocSlot {
@@ -102,7 +109,7 @@ struct Call {
 /// Errors the worker answers a markup call with (as opposed to a page read or an open, which go to the
 /// page as `gl-error`). Only taken as a call's answer while a call is waiting.
 fn is_call_error(c: ErrorCode) -> bool {
-    !matches!(c, ErrorCode::OpenFailed | ErrorCode::ReadFailed | ErrorCode::RenderFailed)
+    !c.is_open_error() && !matches!(c, ErrorCode::ReadFailed | ErrorCode::RenderFailed)
 }
 
 pub struct Host {
@@ -128,6 +135,8 @@ pub struct Host {
     into_gate: Arc<Gate>,
     /// TL.21 (R8): the last `Saved` was incremental (the original's bytes plus a tail).
     last_incremental: AtomicBool,
+    /// PW.1: the locked file the page is asking the password for.
+    locked: Mutex<Option<Locked>>,
 }
 
 #[derive(Clone, Copy)]
@@ -169,7 +178,7 @@ impl Host {
     /// Queue opening `fd` (already probed seekable by the caller). Cancels whatever the worker is
     /// doing first, so a heavy page of the old document does not delay the open. Returns the receiver
     /// the dispatcher answers on; `Err` if an open is already in flight or the engine is gone.
-    pub fn open(&self, fd: OwnedFd) -> Result<mpsc::Receiver<OpenOutcome>, &'static str> {
+    pub fn open(&self, fd: OwnedFd, password: Option<Password>) -> Result<mpsc::Receiver<OpenOutcome>, &'static str> {
         let mut slot = lock(&self.doc);
         if slot.open_wait.is_some() {
             return Err("E_BUSY");
@@ -180,7 +189,7 @@ impl Host {
         slot.open_wait = Some(tx);
         self.client.cancel();
         let journal = Some(self.journal_dir.to_string_lossy().into_owned());
-        if !self.client.send(Request::Open { path, journal }) {
+        if !self.client.send(Request::Open { path, journal, password }) {
             slot.opening = None;
             slot.open_wait = None;
             return Err("E_ENGINE");
@@ -272,6 +281,15 @@ impl Host {
         lock(&self.doc).current.as_ref()?.try_clone().ok()
     }
 
+    /// PW.1: keep a locked file until the page has its password (None: let it go).
+    pub fn set_locked(&self, l: Option<Locked>) {
+        *lock(&self.locked) = l;
+    }
+
+    pub fn take_locked(&self) -> Option<Locked> {
+        lock(&self.locked).take()
+    }
+
     /// TL.21 (R3): start-up recovery of a "save into" marker.
     pub fn into_gate(&self) -> Arc<Gate> {
         self.into_gate.clone()
@@ -360,7 +378,7 @@ impl Host {
 
     /// Answer the waiting open (if any) and move the fds along. The worker has dropped the previous
     /// document by now (it does so before every open), so the previous fd can close.
-    fn finish_open(&self, outcome: Result<(i32, f64), ErrorCode>) -> bool {
+    fn finish_open(&self, outcome: Result<(i32, f64, bool, bool), ErrorCode>) -> bool {
         let (wait, released) = {
             let mut slot = lock(&self.doc);
             let Some(wait) = slot.open_wait.take() else { return false };
@@ -386,7 +404,7 @@ impl Host {
         *lock(&self.direct) = None;
         *lock(&self.restored) = None;
         let doc = self.doc_seq.fetch_add(1, Relaxed) + 1;
-        let _ = wait.send(outcome.map(|(pages, open_ms)| Opened { pages, open_ms, doc }));
+        let _ = wait.send(outcome.map(|(pages, open_ms, locked, editable)| Opened { pages, open_ms, doc, locked, editable }));
         true
     }
 
@@ -396,10 +414,10 @@ impl Host {
         let Some(ev) = self.answer_call(ev) else { return };
         let doc = self.doc();
         match ev {
-            Event::Opened { pages, open_ms } => {
-                self.finish_open(Ok((pages, open_ms)));
+            Event::Opened { pages, open_ms, locked, editable } => {
+                self.finish_open(Ok((pages, open_ms, locked, editable)));
             }
-            Event::Error { code: ErrorCode::OpenFailed, tile: None } if self.finish_open(Err(ErrorCode::OpenFailed)) => {}
+            Event::Error { code, tile: None } if code.is_open_error() && self.finish_open(Err(code)) => {}
             Event::Error { code, .. } => emit(app, "gl-error", ErrorMsg { doc, code: code.code() }),
             Event::Progress { page, stage, ops, elapsed_ms } => {
                 emit(app, "gl-progress", ProgressMsg { doc, page, stage: stage_name(stage), ops, elapsed_ms })
@@ -611,6 +629,7 @@ pub fn start(app: AppHandle) -> std::io::Result<Arc<Host>> {
         restored: Mutex::new(None),
         into_gate: Arc::new(Gate::default()),
         last_incremental: AtomicBool::new(false),
+            locked: Mutex::new(None),
     });
     let h = host.clone();
     std::thread::Builder::new().name("gl-dispatch".into()).spawn(move || {

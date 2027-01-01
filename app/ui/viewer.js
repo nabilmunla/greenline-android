@@ -84,6 +84,8 @@
     saving: false,      // a copy save is running: the tools are blocked
     reload: false,      // gl-reload: the file is being opened again at the same page: the tools are blocked until that has ended
     unsaved: false,     // markups that are not in a saved copy (steps made here, or brought back from the journal)
+    locked: false,      // the file needed its password (PW.1): no picture of it is kept
+    editable: true,     // false: the file forbids markups
     copySaved: false,   // the markups are in a copy saved in this session (Share sends it); else Share sends the open file
     workId: null,       // the Recents id of the copy that carries the work since the last save (null: the open file does)
     sizeMb: 0,          // the file's size, for the "about N MB is needed" sentence
@@ -518,7 +520,7 @@
     for (const b of $("tmgrid").children) b.setAttribute("aria-pressed", String(b.dataset.tool === s.tool));
     for (const b of $("tcolors").children) b.setAttribute("aria-pressed", String(TL.COLORS[+b.dataset.color].rgb.join() === s.color.join()));
     $("t_lock").setAttribute("aria-pressed", String(s.lock));
-    const canEdit = !!toolBackend && toolBackend.editable !== false;
+    const canEdit = !!toolBackend && toolBackend.editable !== false && S.editable !== false;
     $("v_tool").hidden = !canEdit;
     $("v_tool").disabled = !(canEdit && s.ready);
     $("v_tool").classList.toggle("dirty", S.unsaved);
@@ -933,7 +935,7 @@
 
   let thumbSaved = false;
   function saveThumbOnce(bmp, w, h) {
-    if (thumbSaved || !S.recentId) return;
+    if (thumbSaved || !S.recentId || S.locked) return;
     thumbSaved = true;
     try {
       const tw = 160, th = Math.max(1, Math.round(h * tw / w));
@@ -1651,6 +1653,10 @@
   window.addEventListener("popstate", () => {
     if (!backArmed) return;
     backArmed = false;
+    if (!$("vpass").hidden) { // Back with the password sheet up is Cancel; while a password is being tried it waits
+      if (!endPass(null)) { history.pushState({ glViewer: 1 }, ""); backArmed = true; }
+      return;
+    }
     if ($("viewer").hidden) return;
     if (!$("vchoice").hidden) { // Back with the save sheet up closes it (nothing saved) and stays
       closeChoice(null);
@@ -1725,6 +1731,69 @@
     $("openout").hidden = false;
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // A locked file (PW.1). The app keeps the file while the sheet is up; the password goes to the engine only and is not
+  // kept here. The sheet uses the viewer's own history entry: a good password hands it over, Cancel gives it back.
+
+  const PASS_CODES = ["E_NEEDS_PASSWORD", "E_WRONG_PASSWORD"];
+  const asksPass = (e) => !!e && typeof e === "object" && PASS_CODES.indexOf(e.code) >= 0;
+  let passDone = null; // the waiting sheet's resolve; null while a password is being tried
+  function showPassword(on) {
+    $("vpass_in").type = on ? "text" : "password";
+    $("vpass_show").textContent = on ? "Hide" : "Show";
+    $("vpass_show").setAttribute("aria-pressed", String(on));
+  }
+  function askPass(wrong) {
+    showPassword(false);
+    $("vpass_in").value = "";
+    $("vpass_err").textContent = wrong ? "Wrong password. Try again." : "";
+    $("vpass_open").disabled = $("vpass_cancel").disabled = false;
+    $("vpass").hidden = false;
+    if (!backArmed) { history.pushState({ glViewer: 1 }, ""); backArmed = true; }
+    $("vpass_in").focus();
+    return new Promise((r) => { passDone = r; });
+  }
+  // pw: what was typed, or null (Cancel, Back). False if the sheet is not waiting for an answer.
+  function endPass(pw) {
+    const done = passDone;
+    if (!done) return false;
+    passDone = null;
+    $("vpass_in").value = "";
+    $("vpass_open").disabled = $("vpass_cancel").disabled = true;
+    done(pw);
+    return true;
+  }
+  function submitPass() {
+    const pw = $("vpass_in").value; // as typed: spaces count
+    if (pw) endPass(pw); else $("vpass_in").focus();
+  }
+  // Ask until the file opens. Resolves to the OpenInfo; rejects like the open itself (given up: E_PICK_CANCELLED).
+  async function openLocked() {
+    // The engine has let go of the document on screen: its page goes now, its unsaved steps are in the journal.
+    if (S.doc !== null) closeLocal();
+    clearTimeout(settleTimer);
+    abortSharp();
+    resetTouch();
+    $("viewer").hidden = true;
+    const leave = () => { $("vpass").hidden = true; $("vpass_in").blur(); enterViewer(false); };
+    for (let wrong = false; ; wrong = true) {
+      const pw = await askPass(wrong);
+      if (pw === null) {
+        leave();
+        try { await invoke("cancel_locked"); } catch (_) { /* engine gone */ }
+        throw { code: "E_PICK_CANCELLED" };
+      }
+      try {
+        const r = await invoke("open_locked", { password: pw });
+        $("vpass").hidden = true;
+        $("vpass_in").blur();
+        return r;
+      } catch (e) {
+        if (!asksPass(e)) { leave(); throw e; }
+      }
+    }
+  }
+
   // Open a document and show it. source: { kind: "picker" } | { kind: "recent", id } | { kind: "incoming" } |
   // { kind: "reopen" } (TL.24: the current document again, from the fd the app holds).
   // Resolves to the OpenInfo (numbers, fixed codes, recent_id) or null; failures resolve to
@@ -1739,7 +1808,13 @@
     const again = source.kind === "reopen", was = { recentId: S.recentId, incoming: S.incoming };
     try {
       const cmd = again ? "reopen" : source.kind === "recent" ? "open_recent" : source.kind === "incoming" ? "open_incoming" : "open_picked";
-      const r = await invoke(cmd, source.kind === "recent" ? { id: source.id } : {});
+      let r;
+      try {
+        r = await invoke(cmd, source.kind === "recent" ? { id: source.id } : {});
+      } catch (e) {
+        if (!asksPass(e)) throw e;
+        r = await openLocked();
+      }
       if (!r || typeof r.doc !== "number" || !(r.pages > 0)) throw { code: "E_BAD_REPLY" };
       closeLocal();
       S.doc = r.doc;
@@ -1748,6 +1823,8 @@
       S.recentId = again ? was.recentId : r.recent_id || null;
       S.incoming = again ? was.incoming : !!r.incoming;
       S.sizeMb = typeof r.size_mb === "number" && r.size_mb > 0 ? r.size_mb : 0;
+      S.locked = !!r.locked;
+      S.editable = r.editable !== false;
       S.unsaved = false;
       S.copySaved = false;
       S.workId = null; // (a reopen too: it is the original again, with the original's journal)
@@ -1758,6 +1835,7 @@
       enterViewer(true);
       const p = Number.isInteger(startPage) ? Math.min(Math.max(startPage, 0), r.pages - 1) : 0;
       showPage(p);
+      if (!S.editable) showMsg("This file does not allow markups.", false, { autoHide: 6000 });
       askRestored(r.doc);
       return r;
     } catch (e) {
@@ -1854,6 +1932,11 @@
   $("vchoice_into").addEventListener("click", () => pickChoice("into"));
   $("vchoice_save").addEventListener("click", choiceSave);
   $("vchoice_cancel").addEventListener("click", () => closeChoice(null));
+  // The password sheet (PW.1)
+  $("vpass_open").addEventListener("click", submitPass);
+  $("vpass_in").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitPass(); } });
+  $("vpass_cancel").addEventListener("click", () => endPass(null));
+  $("vpass_show").addEventListener("click", () => { showPassword($("vpass_in").type === "password"); $("vpass_in").focus(); });
   $("v_prev").addEventListener("click", () => goToPage(pageBase() - 1));
   $("v_next").addEventListener("click", () => goToPage(pageBase() + 1));
   $("v_fit").addEventListener("click", () => { goFit(); showChrome(true); });

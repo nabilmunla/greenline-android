@@ -141,6 +141,7 @@ pub async fn measure_start(
     measure.end_run(true).map_err(|c| fail(c, false))?;
 
     let opened = pick_and_open(&app, &host).await;
+    host.set_locked(None); // PW.1: this screen does not ask for a password; a locked file counts as a failed open
     match &opened {
         Err(f) if f.code == "E_PICK_CANCELLED" => return Err(fail(f.code, false)),
         // First view starts at once (before the lines below are written and fsynced); the page picks up

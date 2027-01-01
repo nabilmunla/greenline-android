@@ -100,8 +100,22 @@
           const again = cmd === "reopen";
           const answer = () => ({ doc: ++V.doc, pages: pages, open_ms: 5, size_mb: o.sizeMb === undefined ? 1 : o.sizeMb, seekable: true, kind: "pdf",
             recent_id: again ? null : o.recent, incoming: cmd === "open_incoming" });
+          // PW.1: V.lock = { password }: the file is locked; V.opens also lists the tries
+          if (V.lock) { V.lock.cmd = cmd; return Promise.reject({ code: "E_NEEDS_PASSWORD" }); }
           return V.holdOpen && (cmd === "open_recent" || again) ? V.holdOpen.then(answer) : Promise.resolve(answer());
         }
+        case "open_locked": {
+          V.opens.push({ cmd: cmd, args: args });
+          const go = () => {
+            if (V.lock.broken) throw { code: "E_OPEN_FAILED" };
+            if (args.password !== V.lock.password) throw { code: "E_WRONG_PASSWORD" };
+            return { doc: ++V.doc, pages: pages, open_ms: 5, size_mb: 1, seekable: true, kind: "pdf", locked: true, editable: V.lock.editable !== false,
+              recent_id: V.lock.cmd === "reopen" ? null : "r-locked", incoming: V.lock.cmd === "open_incoming" };
+          };
+          return (V.lock.hold || Promise.resolve()).then(go);
+        }
+        case "cancel_locked":
+          return Promise.resolve(null);
         case "show_page": {
           V.shown.push(args.page);
           if (V.engineDead) return Promise.resolve(false); // the host's answer when the engine thread is gone
@@ -764,6 +778,157 @@
       await sleep(30);
       ok(p.$("vmsg").hidden, "no message");
     }));
+
+    // ---------------------------------------------------------------- PW.1: password-protected files
+    const passUp = (p) => !p.$("vpass").hidden;
+    const passErr = (p) => p.$("vpass_err").textContent;
+    const tries = (p) => p.V.opens.filter((o) => o.cmd === "open_locked").map((o) => o.args.password);
+    const typePass = (p, v) => { p.$("vpass_in").value = v; p.$("vpass_open").click(); };
+    // A drawing is open; then a locked one is picked.
+    const withLocked = (lock, fn, o) => withViewer(Object.assign({ recent: "r1" }, o), async (p) => {
+      p.V.lock = Object.assign({ password: " Pa ss " }, lock);
+      const exits = [];
+      p.win.GLViewer.onExit(() => exits.push(1));
+      const op = p.win.GLViewer.open({ kind: "recent", id: "r2" }, 1);
+      await sleep(40);
+      await fn(p, op, exits);
+    });
+
+    await test("PW.1: a locked file asks for its password; a wrong one says so and asks again; the right one opens it, at the page asked", () => withLocked({}, async (p, op) => {
+      ok(passUp(p), "the sheet is up");
+      ok(p.$("viewer").hidden, "no blank sheet and no old drawing behind it");
+      eq(p.$("vpass_in").type, "password", "the password is hidden as it is typed");
+      eq(p.doc.activeElement, p.$("vpass_in"), "ready to type");
+      eq(passErr(p), "");
+      typePass(p, "nope");
+      await sleep(30);
+      ok(passUp(p), "still up");
+      eq(passErr(p), "Wrong password. Try again.");
+      eq(p.$("vpass_in").value, "", "cleared");
+      typePass(p, " Pa ss ");
+      const r = await op;
+      ok(!r.error, "opened");
+      eq(JSON.stringify(tries(p)), '["nope"," Pa ss "]', "sent as typed, spaces too");
+      ok(!passUp(p) && !p.$("viewer").hidden, "the drawing is on screen");
+      eq(p.$("vpass_in").value, "", "nothing left in the field");
+      eq(p.page(), 1);
+    }));
+
+    await test("PW.1: Cancel goes back to the start screen, lets the file go and says nothing", () => withLocked({}, async (p, op, exits) => {
+      p.$("vpass_cancel").click();
+      const r = await op;
+      eq(r.error, "E_PICK_CANCELLED", "quiet");
+      ok(!passUp(p) && p.$("viewer").hidden, "sheet and viewer gone");
+      eq(p.win.GLViewer.isOpen(), false);
+      eq(p.V.invokes.filter((c) => c === "cancel_locked").length, 1);
+      eq(exits.length, 1, "the start screen is told");
+      p.V.lock = null;
+      ok(!(await p.win.GLViewer.open({ kind: "picker" }, 0)).error, "another file opens after it");
+    }));
+
+    await test("PW.1: Back closes the sheet like Cancel; Back while a password is being tried waits", () => withLocked({}, async (p, op, exits) => {
+      let go;
+      p.V.lock.hold = new Promise((r) => { go = r; });
+      typePass(p, "nope");
+      await sleep(20);
+      p.win.dispatchEvent(new p.win.PopStateEvent("popstate"));
+      await sleep(20);
+      ok(passUp(p), "still trying");
+      go();
+      await sleep(30);
+      eq(passErr(p), "Wrong password. Try again.");
+      p.win.dispatchEvent(new p.win.PopStateEvent("popstate"));
+      eq((await op).error, "E_PICK_CANCELLED");
+      ok(!passUp(p) && p.$("viewer").hidden);
+      eq(exits.length, 1);
+    }));
+
+    await test("PW.1: a double tap on Open tries once; an empty field tries nothing; Enter works", () => withLocked({}, async (p, op) => {
+      p.$("vpass_open").click();
+      await sleep(20);
+      eq(tries(p).length, 0, "empty");
+      p.$("vpass_in").value = "x";
+      p.$("vpass_open").click();
+      p.$("vpass_open").click();
+      await sleep(30);
+      eq(tries(p).length, 1);
+      p.$("vpass_in").value = " Pa ss ";
+      p.$("vpass_in").dispatchEvent(new p.win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      ok(!(await op).error);
+    }));
+
+    await test("PW.1: Show makes the password readable, and the next time it is hidden again", () => withLocked({}, async (p, op) => {
+      p.$("vpass_show").click();
+      eq(p.$("vpass_in").type, "text");
+      typePass(p, "nope");
+      await sleep(30);
+      eq(p.$("vpass_in").type, "password");
+      p.$("vpass_cancel").click();
+      await op;
+    }));
+
+    await test("PW.1: nothing in the sheet takes the start screen's styles: every label can be read on the dark box", () => withLocked({}, async (p, op) => {
+      // the phone's light colours, whatever this browser prefers (in dark mode the fault did not show)
+      for (const [k, v] of [["--surface", "#ffffff"], ["--bg", "#ffffff"], ["--text", "#111111"]]) p.doc.documentElement.style.setProperty(k, v);
+      typePass(p, "nope");
+      await sleep(30);
+      const lum = (c) => { const m = c.match(/[\d.]+/g).map(Number); return m.length > 3 && m[3] === 0 ? null : (m[0] * 0.3 + m[1] * 0.59 + m[2] * 0.11) / 255; };
+      for (const id of ["vpass_t", "vpass_in", "vpass_show", "vpass_err", "vpass_cancel", "vpass_open"]) {
+        let bg = null;
+        for (let e = p.$(id); e && bg === null; e = e.parentElement) bg = lum(p.win.getComputedStyle(e).backgroundColor);
+        ok(lum(p.win.getComputedStyle(p.$(id)).color) - bg > 0.4, id + " cannot be read: text " + p.win.getComputedStyle(p.$(id)).color + " on " + bg);
+      }
+      p.$("vpass_cancel").click();
+      await op;
+    }));
+
+    await test("PW.1: no picture of a locked file is kept for Recent", () => withLocked({}, async (p, op) => {
+      const n = p.V.invokes.filter((c) => c === "save_thumb").length;
+      typePass(p, " Pa ss ");
+      await op;
+      await p.shows(1);
+      await sleep(60);
+      eq(p.V.invokes.filter((c) => c === "save_thumb").length, n);
+    }));
+
+    await test("PW.1: a file that unlocks but is damaged ends as a failed open", () => withLocked({ broken: true }, async (p, op, exits) => {
+      typePass(p, "x");
+      eq((await op).error, "E_OPEN_FAILED");
+      ok(!passUp(p) && p.$("viewer").hidden);
+      eq(exits.length, 1);
+    }));
+
+    await test("PW.1: a file that forbids markups has no pencil and says why", () => withLocked({ editable: false }, async (p, op) => {
+      typePass(p, " Pa ss ");
+      await op;
+      await p.shows(1);
+      ok(p.$("v_tool").hidden, "no pencil");
+      eq(p.$("vmsg").hidden ? "" : p.$("vmsg_t").textContent, "This file does not allow markups.");
+      ok(!p.$("v_share").hidden, "it can be shared");
+    }, { backend: GLFakes.makeBackend() }));
+
+    await test("PW.1: the engine's reload of a locked file asks again and opens at the same page", () => withViewer({ recent: "r1" }, async (p) => {
+      p.V.lock = { password: "pw" };
+      p.V.listeners["gl-reload"]({ payload: { doc: 1 } });
+      await sleep(60);
+      ok(passUp(p), "asks");
+      typePass(p, "pw");
+      await sleep(80);
+      ok(!p.$("viewer").hidden && p.win.GLViewer.isOpen());
+      eq(p.win.GLViewer.current().recentId, "r1", "the same Recents entry");
+    }));
+
+    for (const [w, h] of [[360, 800], [360, 420], [915, 412]]) {
+      await test("PW.1: the password sheet fits " + w + " x " + h + ", controls 48 px and apart", () => withLocked({}, async (p, op) => {
+        typePass(p, "nope");
+        await sleep(30);
+        const ids = ["vpass_in", "vpass_show", "vpass_cancel", "vpass_open"], r = ids.map((i) => p.$(i).getBoundingClientRect());
+        r.forEach((b, i) => ok(b.left >= 0 && b.top >= 0 && b.right <= w && b.bottom <= h && b.height >= 48 && b.width >= 48, ids[i] + " " + JSON.stringify(b)));
+        ok(r[1].left - r[0].right >= 7.5 && r[3].left - r[2].right >= 7.5, "8 px apart");
+        p.$("vpass_cancel").click();
+        await op;
+      }, { width: w, height: h, noShowWait: true }));
+    }
 
     // ---------------------------------------------------------------- TL.12: save, share and restore
     // Opened with a recent id ("r1"), a 100 MB file and, unless told otherwise, 2 unsaved steps the journal brought back.

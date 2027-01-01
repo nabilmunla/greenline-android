@@ -75,14 +75,21 @@ int gl_pdf_label_ap(fz_context *ctx, pdf_obj *annot, const unsigned char *ops, s
 	return code;
 }
 
-/* 1 if `doc` is a PDF whose permissions allow adding and changing annotations, else 0. */
+/* 1 if `doc` is a PDF whose permissions allow adding and changing annotations, else 0. PW.1: also 0 for an
+ * encrypted file whose strings and streams use different methods: MuPDF writes new streams with the string
+ * method, so a saved markup would not read back. */
 int gl_pdf_can_annotate(fz_context *ctx, fz_document *doc)
 {
 	int ok = 0;
-	if (!pdf_specifics(ctx, doc))
+	pdf_document *pdf = pdf_specifics(ctx, doc);
+	if (!pdf)
 		return 0;
 	fz_try(ctx)
+	{
 		ok = fz_has_permission(ctx, doc, FZ_PERMISSION_ANNOTATE);
+		if (ok && pdf->crypt && strcmp(pdf_crypt_string_method(ctx, pdf->crypt), pdf_crypt_stream_method(ctx, pdf->crypt)))
+			ok = 0;
+	}
 	fz_catch(ctx)
 	{
 		fz_ignore_error(ctx);

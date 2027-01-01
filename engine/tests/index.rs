@@ -23,7 +23,7 @@ fn add(page: i32, data: AnnotData) -> Request {
 }
 
 fn open(engine: &Engine, path: &std::path::Path) -> i32 {
-    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None });
+    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None, password: None });
     match recv(engine) {
         Event::Opened { pages, .. } => pages,
         e => panic!("open: {e:?}"),

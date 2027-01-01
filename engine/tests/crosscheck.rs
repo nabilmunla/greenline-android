@@ -30,7 +30,7 @@ fn all_sheets_reads_every_page_of_the_set() {
     let _g = serial();
     let set = need_corpus("set.pdf");
     let e = Engine::start().unwrap();
-    e.send(Request::Open { path: set.to_string_lossy().into_owned(), journal: None });
+    e.send(Request::Open { path: set.to_string_lossy().into_owned(), journal: None, password: None });
     let pages = match recv(&e) {
         Event::Opened { pages, .. } => pages,
         other => panic!("{other:?}"),
@@ -111,7 +111,7 @@ fn phone_made_files_for_the_pc_cross_check() {
     std::fs::write(&original, common::build_pdf(&objs)).unwrap();
 
     let e = Engine::start().unwrap();
-    e.send(Request::Open { path: original.to_string_lossy().into_owned(), journal: None });
+    e.send(Request::Open { path: original.to_string_lossy().into_owned(), journal: None, password: None });
     assert!(matches!(recv(&e), Event::Opened { pages: 2, .. }));
     let mut seq = 0;
     let mut step = |ops: Vec<EditOp>| {

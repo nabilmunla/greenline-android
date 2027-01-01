@@ -45,7 +45,7 @@ fn page_info_gives_each_page_its_turn_and_reads_no_drawing() {
     let _g = serial();
     let (path, want) = turned_pages();
     let engine = Engine::start().unwrap();
-    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None });
+    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None, password: None });
     let pages = match recv(&engine) {
         Event::Opened { pages, .. } => pages,
         e => panic!("open: {e:?}"),

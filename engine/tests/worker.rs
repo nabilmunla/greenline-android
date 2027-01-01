@@ -34,9 +34,9 @@ fn until(e: &Engine, timeout: Duration, stop: impl Fn(&Event) -> bool) -> Vec<(I
 }
 
 fn open(e: &Engine, path: &std::path::Path) -> i32 {
-    assert!(e.send(Request::Open { path: path.to_str().unwrap().into(), journal: None }));
+    assert!(e.send(Request::Open { path: path.to_str().unwrap().into(), journal: None, password: None }));
     match next(e, LONG) {
-        Event::Opened { pages, open_ms } => {
+        Event::Opened { pages, open_ms, .. } => {
             eprintln!("  opened: {pages} pages in {open_ms:.1} ms");
             pages
         }
@@ -82,7 +82,7 @@ fn tiny_show_page_tiles_and_errors() {
     // Before any document.
     assert!(e.send(Request::Tile { id: 1, page: 0, zoom: 1.0, x0: 0, y0: 0, gen: 0 }));
     assert_eq!(next(&e, LONG), Event::Error { code: ErrorCode::NoDocument, tile: Some(1) });
-    assert!(e.send(Request::Open { path: "/nonexistent/x.pdf".into(), journal: None }));
+    assert!(e.send(Request::Open { path: "/nonexistent/x.pdf".into(), journal: None, password: None }));
     assert_eq!(next(&e, LONG), Event::Error { code: ErrorCode::OpenFailed, tile: None });
 
     let pages = open(&e, &tiny_pdf());

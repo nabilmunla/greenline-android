@@ -354,7 +354,7 @@ fn recv(engine: &Engine) -> Event {
 fn messages_annots_edit_undo_redo() {
     let _g = serial();
     let engine = Engine::start().expect("engine");
-    engine.send(Request::Open { path: pages_pdf("edit-msg.pdf").to_string_lossy().into_owned(), journal: None });
+    engine.send(Request::Open { path: pages_pdf("edit-msg.pdf").to_string_lossy().into_owned(), journal: None, password: None });
     assert!(matches!(recv(&engine), Event::Opened { pages: 5, .. }));
     engine.send(Request::Undo);
     assert_eq!(recv(&engine), Event::Error { code: ErrorCode::InvalidRequest, tile: None }, "nothing to undo");
@@ -386,7 +386,7 @@ fn five_hundred_edits_on_the_million_line_sheet() {
     let _g = serial();
     let path = need_corpus("lines.pdf");
     let engine = Engine::start().expect("engine");
-    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None });
+    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None, password: None });
     assert!(matches!(recv(&engine), Event::Opened { .. }));
     engine.send(Request::ShowPage { page: 0, fit_width: 1600 });
     loop {

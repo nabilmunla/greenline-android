@@ -306,6 +306,8 @@ pub struct Doc {
     rgb: Colorspace,
     page_count: i32,
     open_ms: f64,
+    /// The password that opened it (None: it needed none). In memory only, for `check_saved`.
+    password: Option<api::Password>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -324,17 +326,39 @@ fn pdf_view(doc: &Document) -> Option<PdfDocument> {
     }
 }
 
+/// Unlock a just opened document. The password it took, None if it needed none.
+fn unlock(doc: &mut Document, password: Option<&api::Password>) -> Result<Option<api::Password>> {
+    if !doc.needs_password()? {
+        return Ok(None);
+    }
+    let p = password.ok_or(Error::Invalid("E_NEEDS_PASSWORD"))?;
+    match doc.authenticate(p.as_str()) {
+        Ok(true) => Ok(Some(p.clone())),
+        _ => Err(Error::Invalid("E_WRONG_PASSWORD")),
+    }
+}
+
 impl Doc {
     /// Open by path (`/proc/self/fd/N` works too). MuPDF reads the file lazily, in pieces, as it would
     /// an SAF file descriptor; `open_ms` and `page_count` are what glspike reported as `open_ms` / `pages`.
+    /// A locked file is refused: `E_NEEDS_PASSWORD`.
     pub fn open(path: impl AsRef<Path>) -> Result<Doc> {
+        Doc::open_with(path, None)
+    }
+
+    /// As [`Doc::open`], with the password of a locked file (`E_NEEDS_PASSWORD`, `E_WRONG_PASSWORD`).
+    pub fn open_with(path: impl AsRef<Path>, password: Option<&api::Password>) -> Result<Doc> {
         let t = Instant::now();
         // Android refuses to reopen an SAF fd by its /proc/self/fd path (seen on the phone, 25 Nov
         // 2026), so such a path is never reopened: MuPDF reads the fd itself (task 2bf.4).
-        let inner = match fd_of_proc_path(path.as_ref()) {
+        let mut inner = match fd_of_proc_path(path.as_ref()) {
             Some(fd) => open_fd_document(fd)?,
             None => Document::open(path.as_ref())?,
         };
+        // PW.1: before anything is read from the file: objects read with the wrong key stay cached. MuPDF
+        // does not refuse a locked file by itself, it draws blank pages. Asked once only: the question
+        // itself tries the empty password and so replaces the key of an open document.
+        let password = unlock(&mut inner, password)?;
         let page_count = inner.page_count()?;
         let pdf = pdf_view(&inner);
         let size = match fd_of_proc_path(path.as_ref()) {
@@ -358,8 +382,14 @@ impl Doc {
             rgb: Colorspace::device_rgb(),
             page_count,
             open_ms,
+            password,
             _not_send: PhantomData,
         })
+    }
+
+    /// True if the file needed its password to open.
+    pub fn is_locked(&self) -> bool {
+        self.password.is_some()
     }
 
     /// The document as a PDF (annotations, saving). None if it is not a PDF.
@@ -487,7 +517,12 @@ impl Doc {
     pub fn check_saved(&self, saved: &Path, incremental: bool) -> Result<()> {
         let bad = || Error::Invalid("E_SAVE_CHECK");
         let pdf = self.pdf.as_ref().ok_or_else(bad)?;
-        let fresh = PdfDocument::open(saved.to_str().ok_or_else(bad)?).map_err(|_| bad())?;
+        let mut fresh = Document::open(saved.to_str().ok_or_else(bad)?).map_err(|_| bad())?;
+        // PW.1: a locked file's save must be locked with the same password (and an open one's must not be).
+        if unlock(&mut fresh, self.password.as_ref()).map_err(|_| bad())? != self.password {
+            return Err(bad());
+        }
+        let fresh = PdfDocument::try_from(fresh).map_err(|_| bad())?;
         if fresh.page_count().map_err(|_| bad())? != self.page_count {
             return Err(bad());
         }

@@ -5,7 +5,7 @@ do, with the SHIPPED test APK (arm64, translated by the x86_64 image).
   python3 -I -B tools/emu/emu.py selftest      offline parts only (no emulator)
   python3 -I -B tools/emu/emu.py all           start, every case, stop (the emulator is stopped whatever happens)
   python3 -I -B tools/emu/emu.py start | stop  by hand, while a case is being worked on
-  python3 -I -B tools/emu/emu.py <case>        one case, emulator already up: install, share, into, kill-half, kill-whole,
+  python3 -I -B tools/emu/emu.py <case>        one case, emulator already up: install, share, password, into, kill-half, kill-whole,
         kill-second, copy-kill, changed, keyboard, steps-mark, steps-into, steps-desktop, steps-set
 
   GL_APK, GL_OLD_APK    another build under test, another 0.1.16 (both signed with the same key)
@@ -96,6 +96,49 @@ def assemble(objs):
     out += b'xref\n0 %d\n0000000000 65535 f \n' % (len(objs) + 1) + b''.join(b'%010d 00000 n \n' % o for o in offs)
     out += b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objs) + 1, x)
     return bytes(out)
+
+
+def rc4(key, data):
+    s, j, out = list(range(256)), 0, bytearray()
+    for i in range(256):
+        j = (j + s[i] + key[i % len(key)]) % 256
+        s[i], s[j] = s[j], s[i]
+    i = j = 0
+    for c in data:
+        i = (i + 1) % 256
+        j = (j + s[i]) % 256
+        s[i], s[j] = s[j], s[i]
+        out.append(c ^ s[(s[i] + s[j]) % 256])
+    return bytes(out)
+
+
+def lock_pdf(pdf, password, owner=b'owner-pw'):
+    """One of our synthetic files, locked by the PDF standard's 128-bit RC4 (ISO 32000-1, 7.6.3: revision 3), written here
+    and not by MuPDF. The files hold no strings, only streams."""
+    md5 = lambda b: hashlib.md5(b).digest()
+    fill = bytes.fromhex('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A')
+    pad = lambda p: (p + fill)[:32]
+    fid, perm = md5(pdf), (-4 & 0xffffffff).to_bytes(4, 'little')
+    def many(b):
+        for _ in range(50):
+            b = md5(b)
+        return b
+    def turns(key, b):
+        for i in range(20):
+            b = rc4(bytes(k ^ i for k in key), b)
+        return b
+    o = turns(many(md5(pad(owner))), pad(password))
+    key = many(md5(pad(password) + o + perm + fid))
+    u = turns(key, md5(fill + fid)) + bytes(16)
+    objs = re.findall(rb'(\d+) 0 obj\n(.*?)\nendobj\n', pdf, re.S)
+    done = []
+    for n, body in objs:
+        m = re.match(rb'(.*\nstream\n)(.*)(\nendstream)$', body, re.S)
+        done.append(m[1] + rc4(md5(key + int(n).to_bytes(3, 'little') + b'\0\0'), m[2]) + m[3] if m else body)
+    done.append(b'<< /Filter /Standard /V 2 /R 3 /Length 128 /P -4 /O <%s> /U <%s> >>' % (o.hex().encode(), u.hex().encode()))
+    out = assemble(done)
+    ids = fid.hex().encode()
+    return out.replace(b' /Root 1 0 R >>', b' /Root 1 0 R /Encrypt %d 0 R /ID [<%s> <%s>] >>' % (len(done), ids, ids))
 
 
 def read_marker(text):
@@ -1011,6 +1054,128 @@ def case_share():
     kill_app()
 
 
+PW = 'Gr33n-test'
+ASKS = 'This PDF is locked. Enter its password.'
+
+
+def type_password(pw):
+    f = [b for t, b, p in nodes() if p == PKG and t in ('Show', 'Hide')][0]
+    sh('input tap %d %d' % (f[0] - 200, (f[1] + f[3]) // 2))
+    time.sleep(0.5)
+    sh("input text '%s'" % pw)
+    time.sleep(0.5)
+    shot('password-sheet')
+    b = max(find('Open', pkg=PKG), key=lambda r: r[1])  # the sheet's button, not the viewer's
+    sh('input tap %d %d' % ((b[0] + b[2]) // 2, (b[1] + b[3]) // 2))
+
+
+def dark(box):
+    """Dark pixels of the sheet on screen: a blank white sheet has none."""
+    raw = adb('exec-out', 'screencap', binary=True)
+    w, h = int.from_bytes(raw[:4], 'little'), int.from_bytes(raw[4:8], 'little')
+    px, n = raw[len(raw) - w * h * 4:], 0
+    for y in range(box[1], box[3]):
+        row = px[(y * w + box[0]) * 4:(y * w + box[2]) * 4]
+        n += sum(1 for i in range(0, len(row), 4) if row[i] < 110 and row[i + 1] < 110 and row[i + 2] < 110)
+    return n
+
+
+def case_password():
+    """PW.1: a file locked with a password."""
+    print('PASSWORD: from the picker, Recents and another app; marked and saved still locked; nothing of the password kept')
+    name = 'gl-locked.pdf'
+    f = '%s/%s' % (DL, name)
+    fresh(name, 0, 0)
+    pdf = lock_pdf(steps_pdf(), PW.encode())
+    put(pdf, f)
+    scan()
+    check(sha(pull(f)) == sha(pdf), 'the locked file is on the device (%d B)' % len(pdf))
+    sh('logcat -c')
+    launch()
+    tap('Open PDF', pkg=PKG)
+    time.sleep(2)
+    if not find(name):
+        tap('Show roots')
+        tap('Downloads', which=-1)
+    tap(name)
+    wait(ASKS, pkg=PKG)
+    check(not find('Go to page', pkg=PKG), 'picker: it asks, no white sheet')
+    type_password('wrong')
+    time.sleep(4)
+    shot('password-wrong')
+    # (read off the picture: the WebView may leave a fresh alert out of the screen dump)
+    raw = adb('exec-out', 'screencap', binary=True)
+    w, px = int.from_bytes(raw[:4], 'little'), raw[len(raw) - int.from_bytes(raw[:4], 'little') * int.from_bytes(raw[4:8], 'little') * 4:]
+    said = sum(1 for i in range(w * 500 * 4, w * 1100 * 4, 4) if px[i:i + 3] == b'\xff\xab\x91')
+    print('  the sentence in the screen dump: %s' % bool(find('Wrong password', exact=False, pkg=PKG)), flush=True)
+    check(said > 200 and bool(find(ASKS, pkg=PKG)), 'a wrong password: told so (%d pixels of the red sentence), asked again' % said)
+    type_password(PW)
+    opened()
+    time.sleep(6)
+    shot('password-open')
+    n = dark((60, 880, 1020, 1580))
+    check(n > 500, 'the right password: the drawing is on screen (%d dark pixels)' % n)
+    draw(0)
+    save('copy')
+    wait(SAVED_COPY, exact=False, pkg=PKG, secs=60)
+    c = pull('%s/Greenline/gl-locked (marked).pdf' % DL)
+    check(c.startswith(pdf) and len(c) > len(pdf) and sha(pull(f)) == sha(pdf), 'a marked copy: the original plus a tail; the original unchanged')
+    kill_app()
+    launch()
+    thumb = sh("find /data/data/%s/files/gl_thumbs -type f 2>/dev/null | wc -l" % PKG).strip()
+    check(thumb == '0', 'no picture of it is kept for Recent')
+    def tap_original():  # (the list reorders at each open: look again; the row, not its "Options for" button)
+        b = [b for t, b, p in nodes() if p == PKG and t.startswith(name)][-1]
+        sh('input tap %d %d' % ((b[0] + b[2]) // 2, (b[1] + b[3]) // 2))
+    tap_original()
+    wait(ASKS, pkg=PKG)
+    sh('input keyevent BACK')  # the keyboard
+    time.sleep(1)
+    if find(ASKS, pkg=PKG):
+        sh('input keyevent BACK')
+    wait('Open PDF', pkg=PKG)
+    check(not find(ASKS, pkg=PKG), 'Recents: it asks; Back gives up and shows the start screen')
+    tap_original()
+    wait(ASKS, pkg=PKG)
+    type_password(PW)
+    opened()
+    draw(60)
+    save('into')
+    wait(SAVED_INTO, exact=False, pkg=PKG, secs=60)
+    now = pull(f)
+    check(now.startswith(pdf) and len(now) > len(pdf), 'Recents: opened, marked, saved into the original (%d -> %d B)' % (len(pdf), len(now)))
+    kill_app()
+    open_with(name, 'Greenline')
+    wait(ASKS, pkg=PKG)
+    type_password(PW)
+    opened()
+    time.sleep(6)
+    check(red(SHEET) > 200, 'from another app: it asks, opens, and the saved markup is drawn')
+    log = sh('logcat -d', check_rc=False, timeout=60)
+    check(PW not in log, 'the password is not in the log')
+    hits = sh("grep -rlF '%s' /data/data/%s 2>/dev/null || true" % (PW, PKG)).split()
+    check(not hits, 'nor anywhere in the app\'s folder %s' % [h.rsplit('/', 1)[-1] for h in hits])
+    kill_app()
+    open(OUT + '/gl-locked-into.pdf', 'wb').write(now)
+    open(OUT + '/gl-locked-copy.pdf', 'wb').write(c)
+    # another PDF program reads what we saved
+    open_with(name, 'Drive PDF')
+    time.sleep(5)
+    shot('password-google-asks')
+    print('  google: %s' % ' | '.join(t for t, _, p in nodes() if t)[:300], flush=True)
+    sh("input text '%s'; input keyevent ENTER" % PW)
+    time.sleep(2)
+    for t in ('Open', 'OK'):
+        if find(t):
+            tap(t)
+            break
+    time.sleep(5)
+    shot('password-google-open')
+    n = red((0, 280, 1080, 2300))
+    check(n > 200, 'Google\'s PDF viewer opens it with the same password and draws the markup (%d red pixels)' % n)
+    sh('am force-stop com.google.android.apps.docs; am force-stop com.google.android.documentsui')
+
+
 def case_steps_desktop():
     print('STEP 21: a sheet marked and measured by the desktop app\'s own code, opened here; a scale change; a copy for the desktop')
     name = 'gl-desktop.pdf'
@@ -1077,7 +1242,7 @@ def case_steps_set():
     print('  (the screen had settled %.1f s after the tap)' % changed)
     kill_app()
 
-CASES = {'install': case_install, 'share': case_share, 'into': case_into, 'kill-half': lambda: case_kill('half'), 'kill-whole': lambda: case_kill('whole'),
+CASES = {'install': case_install, 'share': case_share, 'password': case_password, 'into': case_into, 'kill-half': lambda: case_kill('half'), 'kill-whole': lambda: case_kill('whole'),
          'kill-second': lambda: case_kill('second'), 'copy-kill': case_copy_kill, 'changed': case_changed, 'keyboard': case_keyboard,
          'steps-mark': case_steps_mark, 'steps-into': case_steps_into, 'steps-desktop': case_steps_desktop, 'steps-set': case_steps_set}
 

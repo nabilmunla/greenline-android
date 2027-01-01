@@ -66,7 +66,7 @@ fn start() -> (Arc<TestHost>, mpsc::Receiver<Event>) {
 }
 
 fn open_tiny(host: &TestHost, events: &mpsc::Receiver<Event>) {
-    assert!(host.client.send(Request::Open { path: tiny_pdf().to_str().unwrap().into(), journal: None }));
+    assert!(host.client.send(Request::Open { path: tiny_pdf().to_str().unwrap().into(), journal: None, password: None }));
     match events.recv_timeout(WAIT).expect("no Opened") {
         Event::Opened { pages, .. } => assert_eq!(pages, 3),
         other => panic!("expected Opened, got {other:?}"),
@@ -676,12 +676,12 @@ fn a_reopen_through_a_duplicate_fd_brings_the_journal_back() {
     let journal = Some(dir.to_string_lossy().into_owned());
     let held = std::fs::File::open(tiny_pdf()).unwrap();
     let path_of = |fd: i32| format!("/proc/self/fd/{fd}");
-    assert!(host.client.send(Request::Open { path: path_of(held.as_raw_fd()), journal: journal.clone() }));
+    assert!(host.client.send(Request::Open { path: path_of(held.as_raw_fd()), journal: journal.clone(), password: None }));
     assert!(matches!(events.recv_timeout(WAIT).expect("Opened"), Event::Opened { pages: 3, .. }));
     add_square(&host, &events);
     // (the app's Host::dup_current: OwnedFd::try_clone of the fd it holds)
     let again = held.try_clone().unwrap();
-    assert!(host.client.send(Request::Open { path: path_of(again.as_raw_fd()), journal }));
+    assert!(host.client.send(Request::Open { path: path_of(again.as_raw_fd()), journal, password: None }));
     assert!(matches!(events.recv_timeout(WAIT).expect("Opened"), Event::Opened { pages: 3, .. }));
     assert_eq!(events.recv_timeout(WAIT).expect("Restored"), Event::Restored { steps: 1 });
     drop(held); // the first fd may go: the engine reads through the duplicate

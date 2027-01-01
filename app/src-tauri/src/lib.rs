@@ -89,6 +89,8 @@ pub fn run() {
             open::open_incoming,
             open::open_recent,
             open::reopen,
+            open::open_locked,
+            open::cancel_locked,
             open::list_recents,
             open::remove_recent,
             open::set_last_page,

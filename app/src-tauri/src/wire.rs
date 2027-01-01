@@ -188,6 +188,8 @@ pub fn code_name(c: ErrorCode) -> &'static str {
     match c {
         ErrorCode::NoDocument => "NoDocument",
         ErrorCode::OpenFailed => "OpenFailed",
+        ErrorCode::NeedsPassword => "NeedsPassword",
+        ErrorCode::WrongPassword => "WrongPassword",
         ErrorCode::PageOutOfRange => "PageOutOfRange",
         ErrorCode::InvalidRequest => "InvalidRequest",
         ErrorCode::ReadFailed => "ReadFailed",

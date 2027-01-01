@@ -56,7 +56,7 @@ fn recv(engine: &Engine) -> Event {
 }
 
 fn open_and_show(engine: &Engine, path: &PathBuf) -> Vec<u8> {
-    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None });
+    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None, password: None });
     assert!(matches!(recv(engine), Event::Opened { .. }));
     engine.send(Request::ShowPage { page: 0, fit_width: 1600 });
     loop {
@@ -210,7 +210,7 @@ fn edits_and_layers_go_before_queued_tiles() {
     let _g = serial();
     let path = common::need_corpus("lines.pdf");
     let engine = Engine::start().expect("engine");
-    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None });
+    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None, password: None });
     assert!(matches!(recv(&engine), Event::Opened { .. }));
     // A page read in flight, four tiles queued behind it, then an edit.
     engine.send(Request::ShowPage { page: 0, fit_width: 1600 });

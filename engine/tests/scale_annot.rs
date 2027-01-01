@@ -82,7 +82,7 @@ fn the_scale_string_comes_back_unchanged_and_unknown_keys_survive_an_engine_writ
     let _g = serial();
     let path = desktop_pdf("measure-scales.pdf");
     let e = Engine::start().unwrap();
-    e.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None });
+    e.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: None, password: None });
     assert!(matches!(recv(&e), Event::Opened { .. }));
     e.send(Request::Scales);
     assert_eq!(recv(&e), Event::Scales { json: Some(GCC_DATA.to_string()) }, "exactly the stored string");

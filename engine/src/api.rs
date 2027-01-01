@@ -17,14 +17,35 @@
 //! - Memory guard (`guard.rs`): `DirectMode` comes before the first directly drawn image of its page;
 //!   `MemoryReleased` can arrive at any time (also while idle, after an Android trim).
 
+/// A PDF's password (PW.1). Kept in memory only: its `Debug` never shows it, and nothing writes it anywhere.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Password(String);
+
+impl Password {
+    pub fn new(p: impl Into<String>) -> Password {
+        Password(p.into())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(..)")
+    }
+}
+
 /// Requests to the engine thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// Open a document (a filesystem path or `/proc/self/fd/N`). Closes the current one first.
-    /// Answered by `Opened` or `Error{code: OpenFailed}`. `journal`: the app-private folder of the
+    /// Answered by `Opened` or `Error{code: OpenFailed | NeedsPassword | WrongPassword}` (then there is no
+    /// document). `password`: for a locked file. `journal`: the app-private folder of the
     /// journals of unsaved work (TL.3); when it holds this document's journal its steps are applied
     /// again and `Restored` follows `Opened`. None: no journal (nothing is kept if the app dies).
-    Open { path: String, journal: Option<String> },
+    Open { path: String, journal: Option<String>, password: Option<Password> },
     /// Drop the document and its display list. No answer.
     Close,
     /// The annotations of `page` (0-based), in page space. Answered by `Annots` or `Error`.
@@ -107,8 +128,8 @@ pub enum Stage {
 /// Events from the engine thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// The document is open.
-    Opened { pages: i32, open_ms: f64 },
+    /// The document is open. `locked`: it needed its password. `editable`: it takes markups.
+    Opened { pages: i32, open_ms: f64, locked: bool, editable: bool },
     /// A `ShowPage` step is still running. `ops` is MuPDF's cookie progress counter for that step
     /// (operators or list nodes done; there is no known total). `elapsed_ms` counts from the moment the
     /// engine started the `ShowPage`.
@@ -393,11 +414,20 @@ pub enum ErrorCode {
     /// Not enough memory for the save, even after the page list and the store were released; nothing
     /// was started ("This file is too large to save on this phone. Your markups are kept on the phone.").
     TooLarge = 11,
+    /// The file is locked and no password was given; it is not open.
+    NeedsPassword = 12,
+    /// The file is locked and this is not its password; it is not open.
+    WrongPassword = 13,
 }
 
 impl ErrorCode {
     pub fn code(self) -> u16 {
         self as u16
+    }
+
+    /// How an `Open` can end without a document.
+    pub fn is_open_error(self) -> bool {
+        matches!(self, ErrorCode::OpenFailed | ErrorCode::NeedsPassword | ErrorCode::WrongPassword)
     }
 }
 

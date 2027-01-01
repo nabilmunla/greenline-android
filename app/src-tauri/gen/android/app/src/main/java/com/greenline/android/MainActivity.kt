@@ -21,6 +21,8 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
     window.decorView.setBackgroundColor(BAR_GREEN)
     val content = findViewById<View>(android.R.id.content)
+    // PW.1: no password manager is offered what is typed here (the password of a locked PDF).
+    content.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
     ViewCompat.setOnApplyWindowInsetsListener(content) { v, insets ->
       // (TL.14-F3) the keyboard too: edge to edge the window is not resized for it, so it covered the buttons of
       // the length sheet and the text sheet. getInsets gives the larger of the bars and the keyboard per side.

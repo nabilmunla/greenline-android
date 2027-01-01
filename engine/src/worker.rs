@@ -42,13 +42,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::api::{EditStep, ErrorCode, Event, MemReason, Request, Stage, PROGRESS_EVERY_MS};
+use crate::api::{EditStep, ErrorCode, Event, MemReason, Password, Request, Stage, PROGRESS_EVERY_MS};
 use crate::edit::Editor;
 use crate::journal::{Fingerprint, Journal, Record};
 use std::path::Path;
 use crate::guard::{self, GuardConfig, GUARD_EVERY_MS};
 use crate::view::{lowres_width, Image};
-use crate::{mem, Bounds, Cookie, DisplayList, Doc, TILE_SIZE};
+use crate::{mem, Bounds, Cookie, DisplayList, Doc, Error, TILE_SIZE};
 
 /// What travels on the engine's request channel: a client request, or a wake-up from
 /// [`guard::request_trim`] (the trim itself is read from the guard's sequence number).
@@ -653,7 +653,7 @@ impl Worker {
         while let Some(req) = self.next() {
             match req {
                 Request::Shutdown => break,
-                Request::Open { path, journal } => self.open(&path, journal.as_deref()),
+                Request::Open { path, journal, password } => self.open(&path, journal.as_deref(), password.as_ref()),
                 Request::Close => {
                     self.drop_list();
                     self.journal = None;
@@ -914,7 +914,7 @@ impl Worker {
         self.emit(Event::DirectMode { page, reason, rss_mb: mem::rss_mb() });
     }
 
-    fn open(&mut self, path: &str, journal: Option<&str>) {
+    fn open(&mut self, path: &str, journal: Option<&str>, password: Option<&Password>) {
         self.drop_list();
         self.journal = None;
         self.awaiting_done = None;
@@ -925,16 +925,18 @@ impl Worker {
         self.latest_gen = 0;
         self.reset_region_floor();
         mem::trim();
-        match Doc::open(path) {
+        match Doc::open_with(path, password) {
             Ok(d) => {
-                let (pages, open_ms) = (d.page_count(), d.open_ms());
+                let (pages, open_ms, locked) = (d.page_count(), d.open_ms(), d.is_locked());
                 self.editor = Editor::new(&d).ok();
                 self.doc = Some(d);
-                self.emit(Event::Opened { pages, open_ms });
+                self.emit(Event::Opened { pages, open_ms, locked, editable: self.editor.is_some() });
                 if let Some(dir) = journal {
                     self.restore(path, Path::new(dir));
                 }
             }
+            Err(Error::Invalid("E_NEEDS_PASSWORD")) => self.error(ErrorCode::NeedsPassword, None),
+            Err(Error::Invalid("E_WRONG_PASSWORD")) => self.error(ErrorCode::WrongPassword, None),
             Err(_) => self.error(ErrorCode::OpenFailed, None),
         }
     }

@@ -14,6 +14,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Instant;
 
+use greenline_engine::api::{ErrorCode, Password};
 use greenline_engine::open::probe_fd;
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -38,6 +39,10 @@ pub struct OpenInfo {
     pub(crate) recent_id: Option<String>,
     /// The file was sent by another app (task 2bf.11): Back returns the user there.
     pub(crate) incoming: bool,
+    /// PW.1: the file needed its password (the page keeps no picture of it).
+    pub(crate) locked: bool,
+    /// The file takes markups.
+    pub(crate) editable: bool,
 }
 
 /// Where the document comes from (task 2bf.10). Every source goes through [`open_source`].
@@ -63,10 +68,17 @@ impl OpenFailure {
     fn code(code: &'static str) -> Self {
         OpenFailure { code, seekable: None, kind: None, size_mb: None, pick_to_fd_ms: None, authority: None }
     }
+
+    /// The file is locked and waits for its password.
+    fn asks_password(&self) -> bool {
+        self.code == E_NEEDS_PASSWORD || self.code == E_WRONG_PASSWORD
+    }
 }
 
 const E_NOT_SEEKABLE: &str = "E_NOT_SEEKABLE";
 const E_OPEN_FAILED: &str = "E_OPEN_FAILED";
+const E_NEEDS_PASSWORD: &str = "E_NEEDS_PASSWORD";
+const E_WRONG_PASSWORD: &str = "E_WRONG_PASSWORD";
 const E_BAD_FD: &str = "E_BAD_FD";
 const E_ENGINE: &str = "E_ENGINE";
 
@@ -91,6 +103,7 @@ pub(crate) async fn open_source(app: &AppHandle, host: &Host, source: Source<'_>
     if gate.busy() {
         let _ = tauri::async_runtime::spawn_blocking(move || gate.wait(std::time::Duration::from_secs(30))).await;
     }
+    host.set_locked(None); // a file still waiting for its password is let go
     let gl = app.glfile();
     let picked = match source {
         Source::Picker => gl.pick_pdf().await,
@@ -101,8 +114,8 @@ pub(crate) async fn open_source(app: &AppHandle, host: &Host, source: Source<'_>
     // A file that just went into the recent list but then fails to open (not seekable, damaged) is
     // taken out again, so the list never offers a file that cannot open (2bf review finding 3).
     let new_entry = if picked.recent_new { picked.recent_id.clone() } else { None };
-    let res = open_fd(host, picked).await;
-    if res.is_err() {
+    let res = open_fd(host, picked, None).await;
+    if res.as_ref().is_err_and(|f| !f.asks_password()) {
         if let Some(id) = new_entry {
             let _ = gl.remove_recent(&id).await;
         }
@@ -111,7 +124,7 @@ pub(crate) async fn open_source(app: &AppHandle, host: &Host, source: Source<'_>
 }
 
 /// The probe, refusal and engine open of a detached fd, the same for every source.
-async fn open_fd(host: &Host, picked: tauri_plugin_glfile::Picked) -> Result<Opened, OpenFailure> {
+async fn open_fd(host: &Host, picked: tauri_plugin_glfile::Picked, password: Option<Password>) -> Result<Opened, OpenFailure> {
     let fd_at = Instant::now();
     if picked.fd < 0 {
         return Err(OpenFailure::code(E_BAD_FD));
@@ -130,13 +143,30 @@ async fn open_fd(host: &Host, picked: tauri_plugin_glfile::Picked) -> Result<Ope
     if !probe.seekable {
         return Err(fail(E_NOT_SEEKABLE));
     }
-    let rx = host.open(fd).map_err(&fail)?;
+    let again = fd.try_clone().ok(); // for a locked file: tried again with its password, without a new pick
+    let rx = host.open(fd, password).map_err(&fail)?;
     // Wait for the dispatcher's answer on a blocking-pool thread, off the async runtime.
-    let opened = tauri::async_runtime::spawn_blocking(move || rx.recv())
+    let outcome = tauri::async_runtime::spawn_blocking(move || rx.recv())
         .await
         .map_err(|_| fail(E_ENGINE))?
-        .map_err(|_| fail(E_ENGINE))?
-        .map_err(|_| fail(E_OPEN_FAILED))?;
+        .map_err(|_| fail(E_ENGINE))?;
+    let opened = match outcome {
+        Ok(o) => o,
+        Err(c) => {
+            // (without a second fd there is nothing to try the password on: a failed open, said as such)
+            let code = match c {
+                ErrorCode::NeedsPassword if again.is_some() => E_NEEDS_PASSWORD,
+                ErrorCode::WrongPassword if again.is_some() => E_WRONG_PASSWORD,
+                _ => E_OPEN_FAILED,
+            };
+            let f = fail(code);
+            if f.asks_password() {
+                host.set_locked(again.map(|fd| (fd, picked)));
+            }
+            return Err(f);
+        }
+    };
+    drop(again);
     let info = OpenInfo {
         pages: opened.pages,
         doc: opened.doc,
@@ -148,6 +178,8 @@ async fn open_fd(host: &Host, picked: tauri_plugin_glfile::Picked) -> Result<Ope
         open_ms: opened.open_ms,
         recent_id: picked.recent_id,
         incoming: picked.incoming,
+        locked: opened.locked,
+        editable: opened.editable,
     };
     Ok(Opened { info, fd_at })
 }
@@ -180,7 +212,30 @@ pub async fn reopen(host: State<'_, Arc<Host>>) -> Result<OpenInfo, OpenFailure>
         recent_new: false,
         incoming: false,
     };
-    open_fd(&host, picked).await.map(|o| o.info)
+    open_fd(&host, picked, None).await.map(|o| o.info)
+}
+
+/// PW.1: try the locked file again with a password. `E_WRONG_PASSWORD` keeps it for another try; `E_NONE` if
+/// no file is waiting. The password goes to the engine only: never stored, logged or answered.
+#[tauri::command]
+pub async fn open_locked(app: AppHandle, host: State<'_, Arc<Host>>, password: String) -> Result<OpenInfo, OpenFailure> {
+    use std::os::fd::IntoRawFd;
+    let (fd, mut picked) = host.take_locked().ok_or_else(|| OpenFailure::code("E_NONE"))?;
+    picked.fd = fd.into_raw_fd();
+    let new_entry = if picked.recent_new { picked.recent_id.clone() } else { None };
+    let res = open_fd(&host, picked, Some(Password::new(password))).await;
+    if let (Err(f), Some(id)) = (&res, new_entry) {
+        if !f.asks_password() {
+            let _ = app.glfile().remove_recent(&id).await;
+        }
+    }
+    res.map(|o| o.info)
+}
+
+/// PW.1: the user gave up on the password: let the file go.
+#[tauri::command]
+pub fn cancel_locked(host: State<'_, Arc<Host>>) {
+    host.set_locked(None);
 }
 
 /// Reopen a recent file by its random id (`E_NO_PERMISSION` if the provider took the permission back).
@@ -231,6 +286,7 @@ pub async fn move_to_back(app: AppHandle) -> Result<bool, &'static str> {
 /// Close the open document (and, once the worker has dropped it, its fd). Returns whether one was open.
 #[tauri::command]
 pub fn close_doc(host: State<'_, Arc<Host>>) -> bool {
+    host.set_locked(None);
     host.close()
 }
 

@@ -44,7 +44,7 @@ fn recv(engine: &Engine) -> Event {
 
 /// Open `path` with the journal folder `dir`: (steps restored, or None when no `Restored` came).
 fn open(engine: &Engine, path: &Path, dir: &Path) -> Option<u32> {
-    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()) });
+    engine.send(Request::Open { path: path.to_string_lossy().into_owned(), journal: Some(dir.to_string_lossy().into_owned()), password: None });
     assert!(matches!(recv(engine), Event::Opened { .. }));
     engine.send(Request::Annots { page: 0 });
     match recv(engine) {
