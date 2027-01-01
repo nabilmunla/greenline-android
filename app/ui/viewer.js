@@ -84,7 +84,7 @@
     saving: false,      // a copy save is running: the tools are blocked
     reload: false,      // gl-reload: the file is being opened again at the same page: the tools are blocked until that has ended
     unsaved: false,     // markups that are not in a saved copy (steps made here, or brought back from the journal)
-    copySaved: false,   // a copy of this file was saved in this session (Share has something to share)
+    copySaved: false,   // the markups are in a copy saved in this session (Share sends it); else Share sends the open file
     workId: null,       // the Recents id of the copy that carries the work since the last save (null: the open file does)
     sizeMb: 0,          // the file's size, for the "about N MB is needed" sentence
     restoredShown: null, // the document serial whose "Unsaved markups restored" note has been dealt with
@@ -523,7 +523,7 @@
     $("v_tool").disabled = !(canEdit && s.ready);
     $("v_tool").classList.toggle("dirty", S.unsaved);
     $("v_save").hidden = !S.unsaved;
-    $("v_share").hidden = !(S.unsaved || S.copySaved);
+    $("v_share").hidden = S.doc === null;
     $("v_save").disabled = $("v_share").disabled = S.saving || S.reload;
   }
 
@@ -1072,6 +1072,7 @@
   const COULD_NOT_TEXT = "Could not save. Your markups are still here.";
   const TOO_LARGE_TEXT = "This file is too large to save on this phone. Your markups are kept on the phone.";
   const SHARE_FAILED_TEXT = "Could not share the copy.";
+  const SHARE_FILE_FAILED_TEXT = "Could not share the file.";
   const RESTORED_TEXT = "Unsaved markups restored";
   // 3.6, word for word: what save_into answered -> the sentence (a copy was saved instead).
   const INTO_SAVED_TEXT = "Saved into the original.";
@@ -1176,12 +1177,13 @@
         markFile(false);
         S.workId = into === "SAVED" ? null : typeof copyId === "string" && copyId ? copyId : S.workId;
         if (into === "SAVED") {
+          S.copySaved = false; // an older copy of this session lacks these markups: Share sends the original
           showMsg(INTO_SAVED_TEXT, false);
         } else {
           S.copySaved = true;
-          const share = { label: "Share", run: () => { shareCopy(); } };
-          if (!into) showMsg(SAVED_TEXT, false, { act: share });
-          else showMsg(INTO_TEXT[into] || INTO_ERROR_TEXT, false, { act: share, keep: true });
+          const act = { label: "Share", run: () => { share(); } };
+          if (!into) showMsg(SAVED_TEXT, false, { act });
+          else showMsg(INTO_TEXT[into] || INTO_ERROR_TEXT, false, { act, keep: true });
         }
       } else {
         // After save_into was asked, a retry saves a copy (the original said no, or was put back).
@@ -1241,18 +1243,26 @@
     return mode ? save(mode) : false;
   }
 
-  // Share: with unsaved markups it saves first (through the same choice), then shares the copy of this session; with no copy
-  // yet (nothing saved, or saved into the original) a marked copy is saved to share.
-  async function shareCopy() {
-    if (S.doc === null || S.saving || S.reload) return false;
-    if (S.unsaved && !(await requestSave())) return false;
-    if (!S.copySaved && !(await save("copy"))) return false;
+  // Share: with unsaved markups it saves first (through the same choice). Then the file that holds the markups goes out: the
+  // copy of this session, or the open file itself (no markups, or they were saved into it).
+  // Only the file on screen is sent: while another one is opening the app may already hold that one. One share at a time.
+  let sharing = false;
+  async function share() {
+    const doc = S.doc;
+    if (doc === null || S.saving || S.reload || opening || sharing) return false;
+    sharing = true;
+    let copy = false;
     try {
-      await invoke("share_copy");
+      if (S.unsaved && !(await requestSave())) return false;
+      if (S.doc !== doc || opening || S.reload) return false;
+      copy = S.copySaved;
+      await invoke(copy ? "share_copy" : "share_original");
       return true;
     } catch (_) {
-      showMsg(SHARE_FAILED_TEXT, false, { keep: true });
+      if (S.doc === doc) showMsg(copy ? SHARE_FAILED_TEXT : SHARE_FILE_FAILED_TEXT, false, { keep: true });
       return false;
+    } finally {
+      sharing = false;
     }
   }
 
@@ -1832,7 +1842,7 @@
   $("v_open").addEventListener("click", () => openFrom({ kind: "picker" }));
   $("v_back").addEventListener("click", () => { if (leaveAsked()) showLeave(); else enterViewer(false); });
   $("v_save").addEventListener("click", () => { requestSave(); });
-  $("v_share").addEventListener("click", () => { shareCopy(); });
+  $("v_share").addEventListener("click", () => { share(); });
   $("vleave_no").addEventListener("click", () => { hideLeave(); enterViewer(false); });
   // The leave sheet asks "Save a marked copy before leaving?" (only for a file another app sent): its Save saves a copy.
   $("vleave_save").addEventListener("click", () => {

@@ -134,7 +134,8 @@
     .chrome button { min-width: 48px; min-height: 48px; padding: 0 14px; font-size: 1.05rem; border-radius: 10px;
                      border: 1px solid #fff4; background: #2e7d32; color: #fff; }
     .chrome button:disabled { opacity: 0.35; }
-    #v_direct { font-size: 0.8rem; padding: 4px 10px; border-radius: 12px; background: #f9a825; color: #000; white-space: nowrap; }
+    /* under the bar, not in it: with the label in the row the last button went off a 360 px screen (SH.1) */
+    #v_direct { position: absolute; right: 8px; top: calc(100% + 4px); pointer-events: none; font-size: 0.8rem; padding: 4px 10px; border-radius: 12px; background: #f9a825; color: #000; white-space: nowrap; }
     #v_direct[hidden] { display: none; }
     #vpill { bottom: 12px; display: flex; justify-content: center; align-items: center; gap: 8px; }
     #vpill button { background: #000b; border-color: #fff3; }
@@ -196,7 +197,7 @@
     #jump input { width: 6em; min-height: 48px; font-size: 1.2rem; text-align: center; border-radius: 8px; border: 0; }
     #jump button { min-height: 48px; min-width: 48px; }
 
-    /* Save and Share sit in the top bar once there is a markup; they are icon buttons so the bar fits 360 px. */
+    /* Share is in the top bar of every open file, Save once there is a markup; they are icon buttons so the bar fits 360 px. */
     #vbar { padding: 6px 4px; }
     #vbar button { padding: 0 8px; }
     #v_prev, #v_next { padding: 0 11px; } /* 48 px wide: the pill and the pencil then fit 360 px with 8 px between */
@@ -414,7 +415,7 @@
       <span id="v_direct" hidden title="Drawn without a display list to save memory">direct</span>
       <button id="v_fit" type="button">Fit</button>
       <button id="v_save" type="button" aria-label="Save" hidden><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><path d="M12 3v11M7.5 9.5 12 14l4.5-4.5M5 17v3h14v-3" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-      <button id="v_share" type="button" aria-label="Share" hidden><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 13v7h14v-7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <button id="v_share" type="button" aria-label="Share" hidden><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><path d="M8.6 10.7l6.8-4M8.6 13.3l6.8 4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="18" cy="5.2" r="3" fill="currentColor"/><circle cx="6" cy="12" r="3" fill="currentColor"/><circle cx="18" cy="18.8" r="3" fill="currentColor"/></svg></button>
       <button id="v_info" type="button" aria-label="Info">i</button>
     </div>
     <div id="vinfo" class="chrome"><pre id="stats"></pre></div>

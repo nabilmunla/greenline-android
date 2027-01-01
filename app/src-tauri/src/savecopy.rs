@@ -7,7 +7,8 @@
 //! 4. `save_done {ok}` (markup.rs): `ok` after 3 succeeded, else not.
 //!
 //! At start-up `save_recover` finishes or undoes a save the app was killed in and drops the journal the
-//! marker's state names (engine `journal_drop`). `share_copy` shares the copy saved this session.
+//! marker's state names (engine `journal_drop`). `share_copy` shares the copy saved this session,
+//! `share_original` the open file itself.
 //! Errors are fixed codes only (no names, no URIs).
 
 use std::sync::Arc;
@@ -52,4 +53,10 @@ pub async fn save_recover(app: AppHandle, host: State<'_, Arc<Host>>) -> Result<
 #[tauri::command]
 pub async fn share_copy(app: AppHandle) -> Result<(), ErrJs> {
     app.glfile().share_copy().await.map(|_| ()).map_err(ErrJs::new)
+}
+
+/// SH.1: share the open file itself (`{code}` "NO_DOCUMENT", "E_SHARE").
+#[tauri::command]
+pub async fn share_original(app: AppHandle) -> Result<(), ErrJs> {
+    app.glfile().share_original().await.map(|_| ()).map_err(ErrJs::new)
 }

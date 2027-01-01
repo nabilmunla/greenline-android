@@ -421,6 +421,7 @@
   // invoke() asks first: app.invoke(cmd, args) -> a promise, or undefined when the command is none of these.
   //   save_begin -> null | rejects {code}    save_copy -> {bytes, incremental, old_journal, new_journal} | rejects {code}
   //   publish_copy {oldJournal, newJournal} -> the recent id | rejects {code}    save_done {ok} -> true
+  //   share_original -> null | rejects {code} (opts.shareOriginalFail): the open file itself
   //   share_copy -> null | rejects {code}    restored -> the unsaved steps the journal brought back (once, then 0)
   //   save_into (TL.17/18, src-tauri/src/saveinto.rs) -> one code: "SAVED" (default), a reason code of 3.6, "UNCHANGED",
   //     "PUT_BACK_FAILED" (opts.into) | rejects {code} (opts.intoFail)
@@ -441,11 +442,13 @@
       publish_copy: () => "recent-copy",
       save_done: () => true,
       share_copy: () => null,
+      share_original: () => null,
       restored: () => { const s = steps; steps = 0; return s; },
       save_into: () => { const v = pick(opts.into, n.save_into); return v === undefined || v === null ? "SAVED" : v; },
       save_end: () => true, // TL.21 (R2): the clean end of a save into the original
     };
     const failOf = { save_begin: opts.beginFail, save_copy: opts.copyFail, publish_copy: opts.publishFail, save_done: opts.doneFail, share_copy: opts.shareFail,
+      share_original: opts.shareOriginalFail,
       save_into: opts.intoFail };
     function invoke(cmd, args) {
       if (!Object.prototype.hasOwnProperty.call(answers, cmd)) return undefined;

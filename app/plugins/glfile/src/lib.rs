@@ -275,6 +275,11 @@ impl<R: Runtime> GlFile<R> {
         self.save_call("shareCopy", serde_json::json!({})).await
     }
 
+    /// SH.1: share the open document itself, as it is on the phone.
+    pub async fn share_original(&self) -> Result<serde_json::Value, &'static str> {
+        self.save_call("shareOriginal", serde_json::json!({})).await
+    }
+
     async fn save_call(&self, cmd: &str, args: serde_json::Value) -> Result<serde_json::Value, &'static str> {
         #[cfg(target_os = "android")]
         {

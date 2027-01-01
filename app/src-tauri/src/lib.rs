@@ -115,6 +115,7 @@ pub fn run() {
             savecopy::publish_copy,
             savecopy::save_recover,
             savecopy::share_copy,
+            savecopy::share_original,
             saveinto::save_into,
             saveinto::save_into_recover,
             update::update_check,

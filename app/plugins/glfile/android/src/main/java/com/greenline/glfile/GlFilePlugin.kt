@@ -567,17 +567,45 @@ class GlFilePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("nothing saved", "NO_COPY")
             return
         }
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, copy)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        sendPdf(invoke, copy)
+    }
+
+    /** SH.1: share the open document itself: its own Uri, with the read grant this app holds passed on.
+     *  Nothing is copied. A provider that does not let the grant be passed on ends as E_SHARE. */
+    @Command
+    fun shareOriginal(invoke: Invoke) {
+        val doc = current
+        if (doc == null) {
+            invoke.reject("no document", "NO_DOCUMENT")
+            return
         }
-        try {
-            activity.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-            invoke.resolve(JSObject())
-        } catch (e: Exception) {
-            invoke.reject("could not share", "E_SHARE")
-        }
+        sendPdf(invoke, doc.uri)
+    }
+
+    /** The share sheet for one PDF. The file is opened once first, off the UI thread (a cloud file may have to
+     *  be fetched): a file that is gone, or whose grant is gone, ends as E_SHARE here; some Android versions
+     *  would report it only after the sheet is up. Greenline itself is left out of the sheet: the file would come
+     *  back as one sent by another app, and its Recents entry would lose the write grant. */
+    private fun sendPdf(invoke: Invoke, uri: Uri) {
+        Thread({
+            try {
+                (activity.contentResolver.openFileDescriptor(uri, "r") ?: throw java.io.FileNotFoundException()).close()
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/pdf"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = android.content.ClipData.newRawUri(null, uri) // what the read grant is given for
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                activity.startActivity(Intent.createChooser(send, null).apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(activity.componentName))
+                })
+                invoke.resolve(JSObject())
+            } catch (e: Exception) {
+                // e.message can contain the URI: drop it.
+                invoke.reject("could not share", "E_SHARE")
+            }
+        }, "gl-share").start()
     }
 
     private fun <T> parse(invoke: Invoke, cls: Class<T>): T? = try {
@@ -618,8 +646,17 @@ class GlFilePlugin(private val activity: Activity) : Plugin(activity) {
             val t0 = SystemClock.elapsedRealtimeNanos()
             var noPermission = false
             var size = 0L
+            var seekable = false
             val fd = try {
-                activity.contentResolver.openFileDescriptor(uri, "r")?.also { size = it.statSize }?.detachFd()
+                activity.contentResolver.openFileDescriptor(uri, "r")?.also {
+                    size = it.statSize
+                    seekable = try {
+                        android.system.Os.lseek(it.fileDescriptor, 0, android.system.OsConstants.SEEK_SET)
+                        true
+                    } catch (e: android.system.ErrnoException) {
+                        false
+                    }
+                }?.detachFd()
             } catch (e: SecurityException) {
                 noPermission = true
                 null
@@ -637,7 +674,9 @@ class GlFilePlugin(private val activity: Activity) : Plugin(activity) {
                 // TL.7: what a marked copy of this document is called, and the copy saved so far this
                 // session (replaced by the next save). Kept here: names never leave this class.
                 val ownCopy = recents.idOf(uri)?.let { recents.canOpen(it, false) } == true
-                current = OpenDoc(displayName(uri), if (ownCopy) uri else null, size, uri, id, incoming)
+                // SH.1: a file that cannot be read in pieces is refused by Rust (E_NOT_SEEKABLE) and the page keeps
+                // the file it has, so that one stays current here too (Share and Save must not use the refused file).
+                if (seekable) current = OpenDoc(displayName(uri), if (ownCopy) uri else null, size, uri, id, incoming)
                 val ret = JSObject()
                 ret.put("fd", fd)
                 ret.put("pick_to_fd_ms", ms)

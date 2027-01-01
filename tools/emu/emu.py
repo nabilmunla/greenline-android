@@ -5,7 +5,7 @@ do, with the SHIPPED test APK (arm64, translated by the x86_64 image).
   python3 -I -B tools/emu/emu.py selftest      offline parts only (no emulator)
   python3 -I -B tools/emu/emu.py all           start, every case, stop (the emulator is stopped whatever happens)
   python3 -I -B tools/emu/emu.py start | stop  by hand, while a case is being worked on
-  python3 -I -B tools/emu/emu.py <case>        one case, emulator already up: install, into, kill-half, kill-whole,
+  python3 -I -B tools/emu/emu.py <case>        one case, emulator already up: install, share, into, kill-half, kill-whole,
         kill-second, copy-kill, changed, keyboard, steps-mark, steps-into, steps-desktop, steps-set
 
   GL_APK, GL_OLD_APK    another build under test, another 0.1.16 (both signed with the same key)
@@ -900,6 +900,7 @@ def case_steps_into():
     # 17
     draw(-60)
     before = pull(f)
+    copies = sh('ls -l %s/Greenline 2>/dev/null || true' % DL)  # (step 19 left one on purpose)
     vtap('Share')
     for _ in range(40):
         time.sleep(1)
@@ -907,6 +908,7 @@ def case_steps_into():
             break
     shot('step17-share')
     check(not find('Go to page', pkg=PKG) and len(pull(f)) > len(before), 'step 17: Share saves into the original first, then offers the share sheet')
+    check(sh('ls -l %s/Greenline 2>/dev/null || true' % DL) == copies, 'step 17: and makes no extra copy (the same %d before and after)' % copies.count('.pdf'))
     sh('input keyevent BACK')
     time.sleep(1)
     draw(-120)
@@ -936,6 +938,76 @@ def case_steps_into():
     draw(30)
     vtap('Save')
     check(bool(find('Save a copy', exact=False, pkg=PKG)), 'step 16: "Ask each time" in Settings brings the sheet back')
+    kill_app()
+
+
+def share_sheet(step, name):
+    """Tap Share; Android's share sheet must come up and name the file (it can only read the name through the grant)."""
+    vtap('Share')
+    for _ in range(20):
+        time.sleep(1)
+        if not find('Go to page', pkg=PKG):
+            break
+    time.sleep(3)
+    shot(step)
+    seen = [t for t, _, p in nodes() if p != PKG and t]
+    check(not find('Go to page', pkg=PKG) and seen, '%s: the share sheet is up' % step)
+    print('  sheet: %s' % ' | '.join(seen)[:400], flush=True)
+    check(any(name in t for t in seen), '%s: the sheet names %s' % (step, name))
+    check('Greenline' not in seen, '%s: Greenline is not offered its own file' % step)
+
+
+def print_reads(step):
+    """From the share sheet into another app that needs no account: Android's Print. Its preview can only show the
+    sheet count if that app could open the PDF through the grant."""
+    tap('Print')
+    t0 = time.time()
+    while time.time() - t0 < 40:
+        seen = [t for t, _, p in nodes() if p != PKG and t]
+        if any(re.search(r'\b(1|2)\s*/\s*2\b|Page 1 of 2', t) for t in seen):
+            break
+        time.sleep(1)
+    shot(step)
+    print('  print: %s' % ' | '.join(seen)[:400], flush=True)
+    check(any(re.search(r'\b(1|2)\s*/\s*2\b|Page 1 of 2', t) for t in seen), '%s: the other app opened the PDF (2 pages)' % step)
+    for _ in range(3):
+        sh('input keyevent BACK')
+        time.sleep(0.5)
+
+
+def case_share():
+    """SH.1: Share without any markup."""
+    print('SHARE: a file that is only read, from the picker, from Recents, from another app; after a save into the original')
+    name = 'gl-share.pdf'
+    f = '%s/%s' % (DL, name)
+    pdf = fresh(name, 1, 7)
+    launch()
+    open_by_picker(name)
+    share_sheet('share-picker', name)
+    check(sha(pull(f)) == sha(pdf) and not exists(DL + '/Greenline'), 'share-picker: the file is unchanged and no copy was made')
+    print_reads('share-picker-print')
+    kill_app()
+    launch()
+    tap(name, exact=False, pkg=PKG)
+    opened()
+    share_sheet('share-recent', name)
+    sh('input keyevent BACK')
+    kill_app()
+    open_with(name, 'Greenline')
+    opened()
+    share_sheet('share-incoming', name)
+    check(sha(pull(f)) == sha(pdf) and not exists(DL + '/Greenline'), 'share-incoming: the file is unchanged and no copy was made')
+    print_reads('share-incoming-print')
+    kill_app()
+    # the file goes while it is open: the sentence, no share sheet
+    launch()
+    tap(name, exact=False, pkg=PKG)
+    opened()
+    sh('rm %s' % f)
+    scan()
+    vtap('Share')
+    wait('Could not share the file.', exact=False, pkg=PKG, secs=20)
+    check(bool(find('Go to page', pkg=PKG)), 'share-gone: a deleted file: the sentence, no share sheet')
     kill_app()
 
 
@@ -1005,7 +1077,7 @@ def case_steps_set():
     print('  (the screen had settled %.1f s after the tap)' % changed)
     kill_app()
 
-CASES = {'install': case_install, 'into': case_into, 'kill-half': lambda: case_kill('half'), 'kill-whole': lambda: case_kill('whole'),
+CASES = {'install': case_install, 'share': case_share, 'into': case_into, 'kill-half': lambda: case_kill('half'), 'kill-whole': lambda: case_kill('whole'),
          'kill-second': lambda: case_kill('second'), 'copy-kill': case_copy_kill, 'changed': case_changed, 'keyboard': case_keyboard,
          'steps-mark': case_steps_mark, 'steps-into': case_steps_into, 'steps-desktop': case_steps_desktop, 'steps-set': case_steps_set}
 

@@ -353,11 +353,12 @@
     });
 
     // ================================================================ the viewer in tool mode
-    await test("the pencil enters tool mode: the top bar, pill and pencil go, a bar of 5 buttons shows; Done leaves; Save and Share appear after a markup", () => withViewer({}, async (p) => {
+    await test("the pencil enters tool mode: the top bar, pill and pencil go, a bar of 5 buttons shows; Done leaves; Share is always there, Save appears after a markup", () => withViewer({}, async (p) => {
       ok(p.$("v_tool"), "the pencil button exists");
       eq(p.$("v_tool").disabled, false, "enabled once the fit image is there");
       ok(p.$("v_save") && p.$("v_share"), "Save and Share sit in the top bar");
-      ok(p.$("v_save").hidden && p.$("v_share").hidden, "hidden until there is a markup");
+      ok(p.$("v_save").hidden, "Save is hidden until there is a markup");
+      ok(!p.$("v_share").hidden && !p.$("v_share").disabled, "Share is there as soon as a file is open");
       p.enter();
       await sleep(350);
       eq(p.snap().on, true, "tool mode on");
@@ -1609,9 +1610,9 @@
         await withViewer({ width: W, height: H }, async (p) => {
           const at = W + "x" + H + ": ";
           const land = W > H;
-          // View mode: at most 8 controls.
+          // View mode: at most 9 controls for a fresh file (8 until SH.1 put Share in the bar of every file).
           const view = visibleControls(p);
-          ok(view.length <= 8, at + "view mode has " + view.length + " controls: " + view.map((c) => c.id).join(","));
+          ok(view.length <= 9, at + "view mode has " + view.length + " controls: " + view.map((c) => c.id).join(","));
           for (const c of view) ok(c.r.width >= 48 && c.r.height >= 48, at + c.id + " is " + c.r.width + "x" + c.r.height);
           for (let i = 0; i < view.length; i++) for (let j = i + 1; j < view.length; j++) ok(gapBetween(view[i].r, view[j].r) >= 8, at + view[i].id + " / " + view[j].id + " are too close: " + JSON.stringify([view[i].r, view[j].r]));
           for (const c of view) ok(c.r.left >= 0 && c.r.top >= 0 && c.r.right <= W && c.r.bottom <= H, at + c.id + " is off screen");

@@ -901,6 +901,109 @@
       });
     });
 
+    await test("SH.1: Share is in the top bar of a file with no markups, and sends the file itself: nothing is saved", () => withSave({ app: { restoredSteps: 0 } }, async (p) => {
+      ok(!p.$("v_share").hidden && !p.$("v_share").disabled, "Share shows on a file that is only read");
+      ok(p.$("v_save").hidden, "nothing to save");
+      p.$("v_share").click();
+      await sleep(60);
+      eq(p.V.app.cmds().slice(1).join(","), "share_original", "the open file, no copy made");
+      eq(msg(p), "", "no message: Android's share sheet is up");
+    }));
+
+    await test("SH.1: a file that cannot be shared says so and saves nothing", () => withSave({ app: { restoredSteps: 0, shareOriginalFail: "E_SHARE" } }, async (p) => {
+      p.$("v_share").click();
+      await sleep(60);
+      eq(p.V.app.cmds().slice(1).join(","), "share_original");
+      eq(msg(p), "Could not share the file.");
+    }));
+
+    await test("SH.1: a copy saved, more markups, then saved into the original: Share sends the original, not the older copy", () => withSave({}, async (p) => {
+      p.$("v_save").click();
+      await sleep(80);
+      eq(p.V.app.count("publish_copy"), 1, "a copy first");
+      p.win.GLViewer.setToolBackend(GLFakes.makeBackend());
+      ok(p.tm().enter(), "tool mode");
+      p.drag([60, 300], [300, 300]);
+      await sleep(80);
+      p.tm().done();
+      p.win.GLPrefs.set("saveChoice", "into");
+      p.$("v_save").click();
+      await sleep(120);
+      eq(p.V.app.count("save_into"), 1, "then into the original");
+      p.$("v_share").click();
+      await sleep(60);
+      eq(p.V.app.count("share_copy"), 0, "the older copy lacks the last markups");
+      eq(p.V.app.count("share_original"), 1);
+    }));
+
+    await test("SH.1: while another file is opening, Share sends nothing (the app may already hold the other file); after it, Share works", () => withSave({ app: { restoredSteps: 0 } }, async (p) => {
+      let release;
+      p.V.holdOpen = new Promise((r) => { release = r; });
+      const op = p.win.GLViewer.open({ kind: "recent", id: "r2" }, 0);
+      await sleep(30);
+      p.$("v_share").click();
+      await sleep(40);
+      eq(p.V.app.count("share_original") + p.V.app.count("share_copy"), 0, "nothing shared while it opens");
+      release();
+      await op;
+      await sleep(60);
+      p.$("v_share").click();
+      await sleep(40);
+      eq(p.V.app.count("share_original"), 1, "the new file, once it is on screen");
+    }));
+
+    await test("SH.1: another file opened while Share is still saving: nothing is shared", () => withSave({}, async (p) => {
+      const hold = p.V.app.hold("save_copy");
+      p.$("v_share").click();
+      await sleep(40);
+      ok(p.$("v_share").disabled, "Share is off while it saves");
+      const op = p.win.GLViewer.open({ kind: "recent", id: "r2" }, 0);
+      await sleep(20);
+      hold.release();
+      await op;
+      await sleep(80);
+      eq(p.V.app.count("save_done"), 1, "the save itself ended");
+      eq(p.V.app.count("share_original") + p.V.app.count("share_copy"), 0, "the other file is not sent");
+    }));
+
+    await test("SH.1: a second tap while the first share is still starting does not open a second share sheet", () => withSave({ app: { restoredSteps: 0 } }, async (p) => {
+      const hold = p.V.app.hold("share_original");
+      p.$("v_share").click();
+      p.$("v_share").click();
+      await sleep(40);
+      eq(p.V.app.count("share_original"), 1);
+      hold.release();
+      await sleep(30);
+      p.$("v_share").click();
+      await sleep(30);
+      eq(p.V.app.count("share_original"), 2, "and it works again after");
+    }));
+
+    await test("SH.1: a file whose markup tools are off can still be shared", () => withSave({ backend: Object.assign(GLFakes.makeBackend(), { editable: false }), app: { restoredSteps: 0 } }, async (p) => {
+      ok(p.$("v_tool").hidden, "no pencil");
+      p.$("v_share").click();
+      await sleep(40);
+      eq(p.V.app.count("share_original"), 1);
+    }));
+
+    for (const steps of [0, 2]) {
+      await test("SH.1: 360 px with the 'direct' label up" + (steps ? " and Save" : "") + ": every top bar button is on the screen, 48 px, 8 px apart, clear of the label", () => withSave({ app: { restoredSteps: steps } }, async (p) => {
+        for (const reason of ["list_guard", "soft_limit", "trim"]) {
+          p.V.listeners["gl-direct"]({ payload: { doc: 1, page: 0, reason } });
+          ok(!p.$("v_direct").hidden, "the label shows");
+          const label = p.$("v_direct").getBoundingClientRect();
+          const bs = [...p.$("vbar").querySelectorAll("button")].filter((b) => !b.hidden).map((b) => ({ id: b.id, r: b.getBoundingClientRect() })).sort((a, b) => a.r.left - b.r.left);
+          eq(bs.length, steps ? 6 : 5, "buttons");
+          bs.forEach((b, i) => {
+            ok(b.r.left >= 0 && b.r.right <= 360 && b.r.width >= 48 && b.r.height >= 48, reason + ": " + b.id + " " + JSON.stringify(b.r));
+            if (i) ok(b.r.left - bs[i - 1].r.right >= 7.5, reason + ": " + bs[i - 1].id + " / " + b.id + " too close");
+            ok(label.left >= b.r.right || label.right <= b.r.left || label.top >= b.r.bottom || label.bottom <= b.r.top, reason + ": the label covers " + b.id);
+          });
+          ok(label.left >= 0 && label.right <= 360, "the label is on the screen");
+        }
+      }));
+    }
+
     await test("TL.12: an edit marks the file unsaved for its Recents row (and the pencil dot); a good save clears it", () => withSave({ app: { restoredSteps: 0 } }, async (p) => {
       ok(!marked(p) && p.$("v_save").hidden, "clean after the open");
       const B = GLFakes.makeBackend();
@@ -1482,7 +1585,7 @@
         });
       }
     });
-    await test("TL.18: Share with unsaved markups saves through the same choice first (the sheet; Cancel shares nothing), then shares a copy", async () => {
+    await test("TL.18: Share with unsaved markups saves through the same choice first (the sheet; Cancel shares nothing), then shares what was saved", async () => {
       await withChoice({}, async (p) => {
         p.$("v_share").click();
         await sleep(40);
@@ -1501,7 +1604,7 @@
       await withChoice({ saveChoice: "into" }, async (p) => {
         p.$("v_share").click();
         await sleep(250);
-        eq(p.V.app.cmds().slice(1).join(","), INTO + "," + COPY + ",share_copy", "saved into the original, then a marked copy made to share");
+        eq(p.V.app.cmds().slice(1).join(","), INTO + ",share_original", "saved into the original, which is then what is shared (no second copy)");
       });
     });
 
